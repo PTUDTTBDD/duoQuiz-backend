@@ -1,0 +1,426 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DocumentStatus {
+  UPLOADED
+  QUEUED
+  PARSING
+  READY
+  FAILED_PARSING
+}
+
+enum QuizSetStatus {
+  GENERATING
+  READY
+  FAILED_LLM
+}
+
+enum QuizQuestionStatus {
+  ACTIVE
+  UNDER_REVIEW
+  HIDDEN
+}
+
+enum AttemptMode {
+  IMMEDIATE
+  REVIEW_AFTER_SUBMIT
+}
+
+enum ReviewCardStatus {
+  ACTIVE
+  MASTERED
+}
+
+enum OtpPurpose {
+  PASSWORD_RESET
+}
+
+enum FlagReasonCode {
+  WRONG_ANSWER
+  WRONG_SOURCE
+  UNCLEAR
+  OFF_TOPIC
+  OTHER
+}
+
+enum ProcessingJobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+model User {
+  id              String   @id @default(uuid()) @db.Uuid
+  email           String   @unique
+  passwordHash    String?  @map("password_hash")
+  googleSub       String?  @unique @map("google_sub")
+  fullName        String?  @map("full_name")
+  avatarUrl       String?  @map("avatar_url")
+  reminderEnabled Boolean  @default(true) @map("reminder_enabled")
+  reminderTime    String   @default("20:00") @map("reminder_time") @db.VarChar(5)
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  refreshTokens    RefreshToken[]
+  otpCodes         OtpCode[]
+  subjects         Subject[]
+  documents        Document[]
+  quizSets         QuizSet[]
+  quizAttempts     QuizAttempt[]
+  reviewCards      ReviewCard[]
+  questionFlags    QuestionFlag[]
+  sourceOpenEvents SourceOpenEvent[]
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model OtpCode {
+  id        String     @id @default(uuid()) @db.Uuid
+  userId    String?    @map("user_id") @db.Uuid
+  email     String
+  purpose   OtpPurpose @default(PASSWORD_RESET)
+  codeHash  String     @map("code_hash")
+  attempts  Int        @default(0)
+  expiresAt DateTime   @map("expires_at") @db.Timestamptz(6)
+  usedAt    DateTime?  @map("used_at") @db.Timestamptz(6)
+  createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([email, purpose])
+  @@map("otp_codes")
+}
+
+model Subject {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @map("user_id") @db.Uuid
+  name        String
+  description String?
+  color       String?  @db.VarChar(20)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  documents Document[]
+  quizSets  QuizSet[]
+
+  @@index([userId])
+  @@map("subjects")
+}
+
+model Document {
+  id               String         @id @default(uuid()) @db.Uuid
+  userId           String         @map("user_id") @db.Uuid
+  subjectId        String         @map("subject_id") @db.Uuid
+  originalFilename String         @map("original_filename")
+  storageKey       String         @map("storage_key")
+  mimeType         String         @map("mime_type")
+  sizeBytes        Int            @map("size_bytes")
+  sha256           String?        @db.VarChar(64)
+  pageCount        Int?           @map("page_count")
+  skippedPages     Json?          @map("skipped_pages")
+  status           DocumentStatus @default(UPLOADED)
+  errorCode        String?        @map("error_code")
+  errorMessageSafe String?        @map("error_message_safe")
+  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  processedAt      DateTime?      @map("processed_at") @db.Timestamptz(6)
+
+  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subject          Subject           @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  pages            DocumentPage[]
+  chunks           DocumentChunk[]
+  quizSetDocuments QuizSetDocument[]
+  questionSources  QuestionSource[]
+  processingJobs   ProcessingJob[]
+  sourceOpenEvents SourceOpenEvent[]
+
+  @@index([userId, subjectId])
+  @@index([status])
+  @@map("documents")
+}
+
+model DocumentPage {
+  id              String  @id @default(uuid()) @db.Uuid
+  documentId      String  @map("document_id") @db.Uuid
+  pageNumber      Int     @map("page_number")
+  width           Int
+  height          Int
+  imageStorageKey String  @map("image_storage_key")
+  textCharCount   Int     @default(0) @map("text_char_count")
+  isSkipped       Boolean @default(false) @map("is_skipped")
+  skipReason      String? @map("skip_reason")
+
+  document Document        @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  chunks   DocumentChunk[]
+
+  @@unique([documentId, pageNumber])
+  @@map("document_pages")
+}
+
+model DocumentChunk {
+  id          String @id @default(uuid()) @db.Uuid
+  documentId  String @map("document_id") @db.Uuid
+  pageId      String @map("page_id") @db.Uuid
+  chunkIndex  Int    @map("chunk_index")
+  elementType String @map("element_type")
+  content     String
+  bbox        Json?
+  contentHash String @map("content_hash") @db.VarChar(64)
+
+  document        Document         @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  page            DocumentPage     @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  questionSources QuestionSource[]
+
+  @@index([documentId, pageId])
+  @@map("document_chunks")
+}
+
+model QuizSet {
+  id              String        @id @default(uuid()) @db.Uuid
+  userId          String        @map("user_id") @db.Uuid
+  subjectId       String        @map("subject_id") @db.Uuid
+  title           String
+  questionCount   Int           @default(10) @map("question_count")
+  documentSetHash String        @map("document_set_hash") @db.VarChar(64)
+  cacheKey        String        @map("cache_key") @db.VarChar(64)
+  status          QuizSetStatus @default(GENERATING)
+  promptVersion   String        @map("prompt_version")
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subject           Subject            @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  documents         QuizSetDocument[]
+  questions         QuizQuestion[]
+  attempts          QuizAttempt[]
+  llmGenerationRuns LlmGenerationRun[]
+
+  @@index([userId, cacheKey])
+  @@index([subjectId])
+  @@map("quiz_sets")
+}
+
+model QuizSetDocument {
+  quizSetId  String @map("quiz_set_id") @db.Uuid
+  documentId String @map("document_id") @db.Uuid
+
+  quizSet  QuizSet  @relation(fields: [quizSetId], references: [id], onDelete: Cascade)
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@id([quizSetId, documentId])
+  @@map("quiz_set_documents")
+}
+
+model QuizQuestion {
+  id           String             @id @default(uuid()) @db.Uuid
+  quizSetId    String             @map("quiz_set_id") @db.Uuid
+  questionText String             @map("question_text")
+  options      Json
+  correctIndex Int                @map("correct_index")
+  explanation  String
+  difficulty   String             @default("medium")
+  status       QuizQuestionStatus @default(ACTIVE)
+  createdAt    DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  quizSet          QuizSet           @relation(fields: [quizSetId], references: [id], onDelete: Cascade)
+  sources          QuestionSource[]
+  attemptAnswers   AttemptAnswer[]
+  reviewCards      ReviewCard[]
+  flags            QuestionFlag[]
+  sourceOpenEvents SourceOpenEvent[]
+
+  @@index([quizSetId])
+  @@map("quiz_questions")
+}
+
+model QuestionSource {
+  id         String @id @default(uuid()) @db.Uuid
+  questionId String @map("question_id") @db.Uuid
+  chunkId    String @map("chunk_id") @db.Uuid
+  documentId String @map("document_id") @db.Uuid
+  pageNumber Int    @map("page_number")
+  bbox       Json?
+
+  question QuizQuestion  @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  chunk    DocumentChunk @relation(fields: [chunkId], references: [id], onDelete: Cascade)
+  document Document      @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([questionId])
+  @@map("question_sources")
+}
+
+model QuizAttempt {
+  id             String      @id @default(uuid()) @db.Uuid
+  userId         String      @map("user_id") @db.Uuid
+  quizSetId      String      @map("quiz_set_id") @db.Uuid
+  mode           AttemptMode
+  questionOrder  Json        @map("question_order")
+  score          Int?
+  totalQuestions Int         @map("total_questions")
+  startedAt      DateTime    @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt    DateTime?   @map("completed_at") @db.Timestamptz(6)
+
+  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  quizSet          QuizSet           @relation(fields: [quizSetId], references: [id], onDelete: Cascade)
+  answers          AttemptAnswer[]
+  sourceOpenEvents SourceOpenEvent[]
+
+  @@index([userId, quizSetId])
+  @@map("quiz_attempts")
+}
+
+model AttemptAnswer {
+  id            String   @id @default(uuid()) @db.Uuid
+  attemptId     String   @map("attempt_id") @db.Uuid
+  questionId    String   @map("question_id") @db.Uuid
+  selectedIndex Int      @map("selected_index")
+  isCorrect     Boolean  @map("is_correct")
+  answeredAt    DateTime @default(now()) @map("answered_at") @db.Timestamptz(6)
+
+  attempt  QuizAttempt  @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  question QuizQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@unique([attemptId, questionId])
+  @@map("attempt_answers")
+}
+
+model ReviewCard {
+  id             String           @id @default(uuid()) @db.Uuid
+  userId         String           @map("user_id") @db.Uuid
+  questionId     String           @map("question_id") @db.Uuid
+  box            Int              @default(1)
+  intervalDays   Int              @default(1) @map("interval_days")
+  wrongCount     Int              @default(1) @map("wrong_count")
+  correctStreak  Int              @default(0) @map("correct_streak")
+  status         ReviewCardStatus @default(ACTIVE)
+  lastReviewedAt DateTime?        @map("last_reviewed_at") @db.Timestamptz(6)
+  nextReviewAt   DateTime         @map("next_review_at") @db.Timestamptz(6)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  question QuizQuestion  @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  events   ReviewEvent[]
+
+  @@unique([userId, questionId])
+  @@index([userId, nextReviewAt])
+  @@map("review_cards")
+}
+
+model ReviewEvent {
+  id            String   @id @default(uuid()) @db.Uuid
+  reviewCardId  String   @map("review_card_id") @db.Uuid
+  selectedIndex Int      @map("selected_index")
+  wasCorrect    Boolean  @map("was_correct")
+  previousBox   Int      @map("previous_box")
+  newBox        Int      @map("new_box")
+  reviewedAt    DateTime @default(now()) @map("reviewed_at") @db.Timestamptz(6)
+
+  reviewCard ReviewCard @relation(fields: [reviewCardId], references: [id], onDelete: Cascade)
+
+  @@index([reviewCardId])
+  @@map("review_events")
+}
+
+model QuestionFlag {
+  id         String         @id @default(uuid()) @db.Uuid
+  questionId String         @map("question_id") @db.Uuid
+  userId     String         @map("user_id") @db.Uuid
+  reasonCode FlagReasonCode @map("reason_code")
+  note       String?
+  createdAt  DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  question QuizQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  user     User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, questionId])
+  @@map("question_flags")
+}
+
+model SourceOpenEvent {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  attemptId  String?  @map("attempt_id") @db.Uuid
+  questionId String   @map("question_id") @db.Uuid
+  documentId String   @map("document_id") @db.Uuid
+  pageNumber Int      @map("page_number")
+  hadBbox    Boolean  @default(false) @map("had_bbox")
+  openedAt   DateTime @default(now()) @map("opened_at") @db.Timestamptz(6)
+
+  user     User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attempt  QuizAttempt? @relation(fields: [attemptId], references: [id], onDelete: SetNull)
+  question QuizQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  document Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([userId, openedAt])
+  @@map("source_open_events")
+}
+
+model ProcessingJob {
+  id             String              @id @default(uuid()) @db.Uuid
+  documentId     String              @map("document_id") @db.Uuid
+  bullmqJobId    String?             @map("bullmq_job_id")
+  status         ProcessingJobStatus @default(QUEUED)
+  attempts       Int                 @default(0)
+  errorCode      String?             @map("error_code")
+  errorMessage   String?             @map("error_message")
+  startedAt      DateTime?           @map("started_at") @db.Timestamptz(6)
+  finishedAt     DateTime?           @map("finished_at") @db.Timestamptz(6)
+  createdAt      DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId])
+  @@map("processing_jobs")
+}
+
+model LlmGenerationRun {
+  id         String   @id @default(uuid()) @db.Uuid
+  quizSetId  String   @map("quiz_set_id") @db.Uuid
+  provider   String
+  model      String
+  status     String
+  latencyMs  Int?     @map("latency_ms")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  quizSet     QuizSet         @relation(fields: [quizSetId], references: [id], onDelete: Cascade)
+  usageEvents LlmUsageEvent[]
+
+  @@index([quizSetId])
+  @@map("llm_generation_runs")
+}
+
+model LlmUsageEvent {
+  id               String   @id @default(uuid()) @db.Uuid
+  generationRunId  String   @map("generation_run_id") @db.Uuid
+  inputTokens      Int      @default(0) @map("input_tokens")
+  outputTokens     Int      @default(0) @map("output_tokens")
+  cachedTokens     Int      @default(0) @map("cached_tokens")
+  estimatedCostUsd Decimal  @default(0) @map("estimated_cost_usd") @db.Decimal(12, 6)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  generationRun LlmGenerationRun @relation(fields: [generationRunId], references: [id], onDelete: Cascade)
+
+  @@index([generationRunId])
+  @@map("llm_usage_events")
+}
+
