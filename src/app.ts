@@ -5,6 +5,9 @@ import { buildOpenApiDocument } from "./docs/openapi.generator.js";
 import { errorMiddleware } from "./middlewares/error.middleware.js";
 import { requestIdMiddleware } from "./middlewares/requestId.middleware.js";
 import { healthRouter } from "./modules/health/health.route.js";
+import { authRouter } from "./modules/auth/auth.route.js";
+import { usersRouter } from "./modules/users/users.route.js";
+import { subjectsRouter } from "./modules/subjects/subjects.route.js";
 import { AppError } from "./utils/errors.js";
 
 export function createApp() {
@@ -16,6 +19,9 @@ export function createApp() {
   app.use(requestIdMiddleware);
 
   app.use("/api/v1/health", healthRouter);
+  app.use("/api/v1/auth", authRouter);
+  app.use("/api/v1/users", usersRouter);
+  app.use("/api/v1/subjects", subjectsRouter);
   app.get("/api/v1/openapi.json", (_req, res) => {
     res.json(buildOpenApiDocument());
   });

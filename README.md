@@ -25,3 +25,22 @@ pnpm lint
 pnpm test
 pnpm openapi:export
 ```
+
+## API Auth và hồ sơ
+
+Các route đã có: `POST /api/v1/auth/{register,login,google,refresh,logout,forgot-password,verify-otp,reset-password}` và `GET/PATCH /api/v1/users/me`. Contract JSON ở `GET /api/v1/openapi.json`; xuất file chia sẻ bằng `pnpm openapi:export`.
+
+1. Sao chép `.env.example` thành `.env`. Thay **hai** JWT secret bằng hai chuỗi ngẫu nhiên khác nhau, mỗi chuỗi tối thiểu 32 ký tự trước khi triển khai production. Không commit `.env`.
+2. Để bật Google Sign-In, tạo OAuth Web Client ID cho ứng dụng và điền `GOOGLE_CLIENT_ID` ở backend. Điền cùng Web Client ID vào `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` của frontend; Android Client ID của app dùng ở cấu hình mobile riêng. Mobile phải lấy **Google ID Token** có audience tương ứng rồi gửi `{ "idToken": "..." }` tới `/auth/google`. Nếu chưa điền, endpoint trả `GOOGLE_NOT_CONFIGURED` (503); Email/Password vẫn dùng được.
+3. Để bật quên mật khẩu qua email, điền `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM`. Nếu chưa điền, `/auth/forgot-password` trả `EMAIL_NOT_CONFIGURED` (503). OTP chỉ lưu dạng HMAC-SHA-256, hiệu lực 10 phút, tối đa 5 lần thử và giới hạn gửi lại.
+4. Chạy migration và API. `POST /auth/register` hoặc `/auth/login` trả `accessToken`, `refreshToken`, `user`. Gửi `Authorization: Bearer <accessToken>` khi gọi `/users/me`. Khi access token hết hạn, gọi `/auth/refresh` với refresh token hiện tại và thay **cả hai** token trên app; refresh token cũ bị vô hiệu. `POST /auth/logout` nhận refresh token để thu hồi. Sau khi đặt lại mật khẩu, các refresh token cũ bị thu hồi.
+
+PostgreSQL lưu user, refresh token và OTP; Redis không bắt buộc cho riêng nhóm API này. Cần PostgreSQL chạy để kiểm tra các luồng có dữ liệu thật. Có thể dùng OpenAPI và unit/API tests trong lúc chưa cấu hình Google/SMTP.
+
+Để chạy các integration test với PostgreSQL thật, tạo một schema thử nghiệm riêng, chạy migration vào schema đó, rồi đặt `RUN_BACKEND_DB_TEST=1` và `DATABASE_URL` trỏ tới schema thử nghiệm khi chạy `pnpm test`. Các test tạo email ngẫu nhiên và xóa user sau khi chạy; email gửi đi được giả lập. Sau khi frontend cài dependencies, chạy `pnpm api:sync` trong `duoQuiz-frontend` để cập nhật types từ OpenAPI đã export.
+
+## API môn học
+
+Các route yêu cầu Bearer Access Token: `GET/POST /api/v1/subjects` và `GET/PATCH/DELETE /api/v1/subjects/:subjectId`. Danh sách trả `{ "subjects": [...] }`; tạo/xem/sửa trả `{ "subject": { "id", "name", "description", "color", "createdAt", "updatedAt" } }`. Mỗi truy vấn lọc bằng `userId` từ token; ID môn của người khác trả `404 SUBJECT_NOT_FOUND`.
+
+Môn có PDF chưa được xóa sẽ trả `409 SUBJECT_NOT_EMPTY` khi gọi DELETE, kèm `details.documentCount`. Hãy xóa tài liệu qua API tài liệu ở M2 trước để PDF và WebP được dọn khỏi storage. Khi môn không còn PDF, DELETE xóa môn và các quiz liên quan qua khóa ngoại cascade; không cần API xóa quiz riêng.
