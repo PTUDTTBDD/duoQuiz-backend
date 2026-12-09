@@ -63,9 +63,10 @@ model User {
   googleSub       String?  @unique @map("google_sub")
   fullName        String?  @map("full_name")
   avatarUrl       String?  @map("avatar_url")
-  reminderEnabled Boolean  @default(true) @map("reminder_enabled")
-  reminderTime    String   @default("20:00") @map("reminder_time") @db.VarChar(5)
-  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  reminderEnabled    Boolean   @default(true) @map("reminder_enabled")
+  reminderTime       String    @default("20:00") @map("reminder_time") @db.VarChar(5)
+  reminderOptedOutAt DateTime? @map("reminder_opted_out_at") @db.Timestamptz(6)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   refreshTokens    RefreshToken[]
@@ -201,8 +202,10 @@ model QuizSet {
   userId          String        @map("user_id") @db.Uuid
   subjectId       String        @map("subject_id") @db.Uuid
   title           String
-  questionCount   Int           @default(10) @map("question_count")
-  documentSetHash String        @map("document_set_hash") @db.VarChar(64)
+  questionCount         Int           @default(10) @map("question_count")
+  difficulty            String        @default("mixed")
+  coalescedRequestCount Int           @default(0) @map("coalesced_request_count")
+  documentSetHash       String        @map("document_set_hash") @db.VarChar(64)
   cacheKey        String        @map("cache_key") @db.VarChar(64)
   status          QuizSetStatus @default(GENERATING)
   promptVersion   String        @map("prompt_version")
@@ -335,7 +338,8 @@ model ReviewEvent {
   newBox        Int      @map("new_box")
   reviewedAt    DateTime @default(now()) @map("reviewed_at") @db.Timestamptz(6)
 
-  reviewCard ReviewCard @relation(fields: [reviewCardId], references: [id], onDelete: Cascade)
+  reviewCard       ReviewCard        @relation(fields: [reviewCardId], references: [id], onDelete: Cascade)
+  sourceOpenEvents SourceOpenEvent[]
 
   @@index([reviewCardId])
   @@map("review_events")
@@ -358,28 +362,33 @@ model QuestionFlag {
 
 model SourceOpenEvent {
   id         String   @id @default(uuid()) @db.Uuid
-  userId     String   @map("user_id") @db.Uuid
-  attemptId  String?  @map("attempt_id") @db.Uuid
-  questionId String   @map("question_id") @db.Uuid
-  documentId String   @map("document_id") @db.Uuid
-  pageNumber Int      @map("page_number")
-  hadBbox    Boolean  @default(false) @map("had_bbox")
-  openedAt   DateTime @default(now()) @map("opened_at") @db.Timestamptz(6)
+  userId        String   @map("user_id") @db.Uuid
+  attemptId     String?  @map("attempt_id") @db.Uuid
+  reviewEventId String?  @map("review_event_id") @db.Uuid
+  questionId    String   @map("question_id") @db.Uuid
+  documentId    String   @map("document_id") @db.Uuid
+  pageNumber    Int      @map("page_number")
+  hadBbox       Boolean  @default(false) @map("had_bbox")
+  openedAt      DateTime @default(now()) @map("opened_at") @db.Timestamptz(6)
 
-  user     User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  attempt  QuizAttempt? @relation(fields: [attemptId], references: [id], onDelete: SetNull)
-  question QuizQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
-  document Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attempt     QuizAttempt? @relation(fields: [attemptId], references: [id], onDelete: SetNull)
+  reviewEvent ReviewEvent? @relation(fields: [reviewEventId], references: [id], onDelete: SetNull)
+  question    QuizQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  document    Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
   @@index([userId, openedAt])
+  @@index([reviewEventId])
   @@map("source_open_events")
 }
 
 model ProcessingJob {
   id             String              @id @default(uuid()) @db.Uuid
   documentId     String              @map("document_id") @db.Uuid
-  bullmqJobId    String?             @map("bullmq_job_id")
-  status         ProcessingJobStatus @default(QUEUED)
+  bullmqJobId  String?             @map("bullmq_job_id")
+  expectedEtag String?             @map("expected_etag")
+  snapshotKey  String?             @map("snapshot_key")
+  status       ProcessingJobStatus @default(QUEUED)
   attempts       Int                 @default(0)
   errorCode      String?             @map("error_code")
   errorMessage   String?             @map("error_message")

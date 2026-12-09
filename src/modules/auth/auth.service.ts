@@ -87,21 +87,28 @@ export async function googleLogin(idToken: string) {
   const email = payload.email.trim().toLowerCase();
   let user = await prisma.user.findUnique({ where: { googleSub: payload.sub } });
   if (!user) {
-    user = await prisma.user.findUnique({ where: { email } });
-    if (user?.googleSub && user.googleSub !== payload.sub) {
-      throw new AppError(409, "GOOGLE_ACCOUNT_CONFLICT", "Email đã liên kết với Google khác.");
-    }
-    if (user) {
-      if (!user.googleSub) {
-        const linked = await prisma.user.updateMany({
-          where: { id: user.id, googleSub: null },
-          data: { googleSub: payload.sub, avatarUrl: user.avatarUrl ?? payload.picture ?? null },
-        });
-        if (linked.count !== 1) {
-          throw new AppError(409, "GOOGLE_ACCOUNT_CONFLICT", "Email đã liên kết với Google khác.");
-        }
-        user = await prisma.user.findUniqueOrThrow({ where: { id: user.id } });
+    const existingByEmail = await prisma.user.findUnique({ where: { email } });
+    if (existingByEmail) {
+      if (existingByEmail.googleSub && existingByEmail.googleSub !== payload.sub) {
+        throw new AppError(409, "GOOGLE_ACCOUNT_CONFLICT", "Email đã liên kết với tài khoản Google khác.");
       }
+      // H1: Never auto-link a Google identity onto an unverified Email/Password account
+      // while keeping its passwordHash (prevents pre-registration account takeover).
+      if (existingByEmail.passwordHash) {
+        throw new AppError(
+          409,
+          "EMAIL_PASSWORD_ACCOUNT_EXISTS",
+          "Email này đã đăng ký bằng mật khẩu. Vui lòng đăng nhập bằng Email và mật khẩu.",
+        );
+      }
+      const linked = await prisma.user.updateMany({
+        where: { id: existingByEmail.id, googleSub: null, passwordHash: null },
+        data: { googleSub: payload.sub, avatarUrl: existingByEmail.avatarUrl ?? payload.picture ?? null },
+      });
+      if (linked.count !== 1) {
+        throw new AppError(409, "GOOGLE_ACCOUNT_CONFLICT", "Không thể liên kết tài khoản Google. Vui lòng thử lại.");
+      }
+      user = await prisma.user.findUniqueOrThrow({ where: { id: existingByEmail.id } });
     } else {
       try {
         user = await prisma.user.create({
@@ -114,9 +121,15 @@ export async function googleLogin(idToken: string) {
         });
       } catch (error) {
         if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-          throw new AppError(409, "GOOGLE_ACCOUNT_CONFLICT", "Tài khoản đã tồn tại. Vui lòng thử lại.");
+          const raced = await prisma.user.findUnique({ where: { googleSub: payload.sub } });
+          if (raced) {
+            user = raced;
+          } else {
+            throw new AppError(409, "GOOGLE_ACCOUNT_CONFLICT", "Tài khoản đã tồn tại. Vui lòng thử lại.");
+          }
+        } else {
+          throw error;
         }
-        throw error;
       }
     }
   }
@@ -163,35 +176,45 @@ export async function requestPasswordReset(email: string) {
   // Keep the same public response for known and unknown addresses.
   if (!user) return;
 
-  const now = new Date();
-  const recent = await prisma.otpCode.findFirst({
-    where: { email, purpose: "PASSWORD_RESET" },
-    orderBy: { createdAt: "desc" },
-  });
-  if (recent && now.getTime() - recent.createdAt.getTime() < OTP_MIN_RESEND_MS) return;
-  const hourlyCount = await prisma.otpCode.count({
-    where: { email, purpose: "PASSWORD_RESET", createdAt: { gte: new Date(now.getTime() - 60 * 60 * 1000) } },
-  });
-  if (hourlyCount >= OTP_MAX_REQUESTS_PER_HOUR) return;
-
   const code = randomInt(0, 1_000_000).toString().padStart(6, "0");
-  await prisma.otpCode.updateMany({
-    where: { email, purpose: "PASSWORD_RESET", usedAt: null },
-    data: { usedAt: now },
+
+  // M4: Serialize OTP rate-limit checks and issuance per user using row-level lock
+  const otp = await prisma.$transaction(async (tx) => {
+    if (typeof tx.$queryRaw === "function") {
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id}::uuid FOR UPDATE`;
+    }
+    const now = new Date();
+    const recent = await tx.otpCode.findFirst({
+      where: { email, purpose: "PASSWORD_RESET" },
+      orderBy: { createdAt: "desc" },
+    });
+    if (recent && now.getTime() - recent.createdAt.getTime() < OTP_MIN_RESEND_MS) return null;
+    const hourlyCount = await tx.otpCode.count({
+      where: { email, purpose: "PASSWORD_RESET", createdAt: { gte: new Date(now.getTime() - 60 * 60 * 1000) } },
+    });
+    if (hourlyCount >= OTP_MAX_REQUESTS_PER_HOUR) return null;
+
+    await tx.otpCode.updateMany({
+      where: { email, purpose: "PASSWORD_RESET", usedAt: null },
+      data: { usedAt: now },
+    });
+    return tx.otpCode.create({
+      data: {
+        userId: user.id,
+        email,
+        purpose: "PASSWORD_RESET",
+        codeHash: hashOtp(email, code),
+        expiresAt: new Date(now.getTime() + OTP_TTL_MS),
+      },
+    });
   });
-  const otp = await prisma.otpCode.create({
-    data: {
-      userId: user.id,
-      email,
-      purpose: "PASSWORD_RESET",
-      codeHash: hashOtp(email, code),
-      expiresAt: new Date(now.getTime() + OTP_TTL_MS),
-    },
-  });
+
+  if (!otp) return;
+
   try {
     await sendPasswordResetCode(email, code);
   } catch {
-    await prisma.otpCode.delete({ where: { id: otp.id } });
+    await prisma.otpCode.delete({ where: { id: otp.id } }).catch(() => undefined);
     throw new AppError(503, "EMAIL_DELIVERY_FAILED", "Không gửi được email. Vui lòng thử lại sau.");
   }
 }
@@ -224,10 +247,17 @@ export async function resetPassword(resetToken: string, newPassword: string) {
   const passwordHash = await argon2.hash(newPassword, { type: argon2.argon2id });
   const now = new Date();
   await prisma.$transaction(async (tx) => {
+    if (typeof tx.$queryRaw === "function") {
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${payload.sub}::uuid FOR UPDATE`;
+    }
     const consumed = await tx.otpCode.deleteMany({
       where: { id: payload.otpId, userId: payload.sub, usedAt: { not: null }, expiresAt: { gt: now } },
     });
     if (consumed.count !== 1) throw new AppError(401, "INVALID_TOKEN", "Reset token đã sử dụng hoặc hết hạn.");
+    // M5: Invalidate ALL remaining password reset OTPs/grants for this user
+    await tx.otpCode.deleteMany({
+      where: { userId: payload.sub, purpose: "PASSWORD_RESET" },
+    });
     await tx.user.update({ where: { id: payload.sub }, data: { passwordHash } });
     await tx.refreshToken.updateMany({
       where: { userId: payload.sub, revokedAt: null },

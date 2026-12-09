@@ -17,11 +17,31 @@ usersRouter.get("/me", asyncHandler(async (req, res) => {
 }));
 
 usersRouter.patch("/me", validateBody(updateMeSchema), asyncHandler(async (req, res) => {
-  const result = await prisma.user.updateMany({
-    where: { id: req.userId! },
-    data: req.body,
+  const userId = req.userId!;
+  // R7: Record dedicated reminderOptedOutAt timestamp ONLY on reminderEnabled transitions,
+  // unaffected by fullName, reminderTime, or password updates.
+  const updated = await prisma.$transaction(async (tx) => {
+    const current = await tx.user.findUnique({
+      where: { id: userId },
+      select: { id: true, reminderEnabled: true, reminderOptedOutAt: true },
+    });
+    if (!current) throw new AppError(404, "USER_NOT_FOUND", "Không tìm thấy tài khoản.");
+
+    let reminderOptedOutAtUpdate: Date | null | undefined;
+    if (req.body.reminderEnabled === false && current.reminderEnabled) {
+      reminderOptedOutAtUpdate = new Date();
+    } else if (req.body.reminderEnabled === true) {
+      reminderOptedOutAtUpdate = null;
+    }
+
+    return tx.user.update({
+      where: { id: userId },
+      data: {
+        ...req.body,
+        ...(reminderOptedOutAtUpdate !== undefined ? { reminderOptedOutAt: reminderOptedOutAtUpdate } : {}),
+      },
+    });
   });
-  if (result.count !== 1) throw new AppError(404, "USER_NOT_FOUND", "Không tìm thấy tài khoản.");
-  const user = await prisma.user.findUniqueOrThrow({ where: { id: req.userId! } });
-  res.json({ user: publicUser(user) });
+
+  res.json({ user: publicUser(updated) });
 }));

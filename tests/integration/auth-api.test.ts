@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   register: vi.fn(), login: vi.fn(), googleLogin: vi.fn(), refresh: vi.fn(), logout: vi.fn(),
   requestPasswordReset: vi.fn(), verifyPasswordResetOtp: vi.fn(), resetPassword: vi.fn(),
-  userFindUnique: vi.fn(), userFindUniqueOrThrow: vi.fn(), userUpdateMany: vi.fn(),
+  userFindUnique: vi.fn(), userFindUniqueOrThrow: vi.fn(), userUpdate: vi.fn(), userUpdateMany: vi.fn(),
 }));
 
 vi.mock("../../src/modules/auth/auth.service.js", () => ({
@@ -14,13 +14,20 @@ vi.mock("../../src/modules/auth/auth.service.js", () => ({
     reminderEnabled: user.reminderEnabled, reminderTime: user.reminderTime,
   }),
 }));
-vi.mock("../../src/config/prisma.js", () => ({
-  prisma: { user: {
+vi.mock("../../src/config/prisma.js", () => {
+  const userClient = {
     findUnique: mocks.userFindUnique,
     findUniqueOrThrow: mocks.userFindUniqueOrThrow,
+    update: mocks.userUpdate,
     updateMany: mocks.userUpdateMany,
-  } },
-}));
+  };
+  return {
+    prisma: {
+      user: userClient,
+      $transaction: (fn: (tx: { user: typeof userClient }) => unknown) => fn({ user: userClient }),
+    },
+  };
+});
 
 import { createApp } from "../../src/app.js";
 import { createAccessToken, createRefreshToken } from "../../src/modules/auth/auth.tokens.js";
@@ -36,6 +43,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.userFindUnique.mockResolvedValue(user);
   mocks.userFindUniqueOrThrow.mockResolvedValue(user);
+  mocks.userUpdate.mockResolvedValue({ ...user, reminderEnabled: false, reminderTime: "08:30" });
   mocks.userUpdateMany.mockResolvedValue({ count: 1 });
 });
 
@@ -78,8 +86,9 @@ describe("auth and profile HTTP contract", () => {
       .set("Authorization", `Bearer ${token}`)
       .send({ reminderEnabled: false, reminderTime: "08:30" });
     expect(res.status).toBe(200);
-    expect(mocks.userUpdateMany).toHaveBeenCalledWith({
-      where: { id: userId }, data: { reminderEnabled: false, reminderTime: "08:30" },
+    expect(mocks.userUpdate).toHaveBeenCalledWith({
+      where: { id: userId },
+      data: { reminderEnabled: false, reminderTime: "08:30", reminderOptedOutAt: expect.any(Date) },
     });
   });
 

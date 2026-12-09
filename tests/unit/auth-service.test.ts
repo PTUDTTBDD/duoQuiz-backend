@@ -112,6 +112,37 @@ describe("Google sign-in", () => {
       env.GOOGLE_CLIENT_ID = original;
     }
   });
+
+  it("rejects auto-linking Google onto an existing Email/Password account (H1)", async () => {
+    const original = env.GOOGLE_CLIENT_ID;
+    env.GOOGLE_CLIENT_ID = "test-web-client-id";
+    try {
+      db.googleVerifyIdToken.mockResolvedValue({
+        getPayload: () => ({ sub: "google-sub-victim", email: user.email, email_verified: true }),
+      });
+      db.userFindUnique
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...user, googleSub: null, passwordHash: "$argon2id$attacker" });
+      await expect(googleLogin("victim-google-id-token"))
+        .rejects.toMatchObject({ statusCode: 409, code: "EMAIL_PASSWORD_ACCOUNT_EXISTS" });
+      expect(db.userCreate).not.toHaveBeenCalled();
+    } finally {
+      env.GOOGLE_CLIENT_ID = original;
+    }
+  });
+
+  it("rejects an invalid Google ID token", async () => {
+    const original = env.GOOGLE_CLIENT_ID;
+    env.GOOGLE_CLIENT_ID = "test-web-client-id";
+    try {
+      db.googleVerifyIdToken.mockRejectedValue(new Error("invalid signature"));
+      await expect(googleLogin("invalid-id-token"))
+        .rejects.toMatchObject({ code: "INVALID_GOOGLE_TOKEN" });
+      expect(db.userCreate).not.toHaveBeenCalled();
+    } finally {
+      env.GOOGLE_CLIENT_ID = original;
+    }
+  });
 });
 
 describe("refresh token rotation", () => {
@@ -137,6 +168,19 @@ describe("password reset OTP", () => {
     expect(db.otpUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
       data: { attempts: { increment: 1 } },
     }));
+  });
+
+  it.each([
+    ["expired", new Date(Date.now() - 1_000), 0],
+    ["maximum attempts reached", new Date(Date.now() + 60_000), 5],
+  ])("rejects an OTP when %s", async (_case, expiresAt, attempts) => {
+    db.otpFindFirst.mockResolvedValue({
+      id: "otp-1", userId, email: user.email, codeHash: hashOtp(user.email, "123456"),
+      attempts, usedAt: null, expiresAt,
+    });
+    await expect(verifyPasswordResetOtp(user.email, "123456"))
+      .rejects.toMatchObject({ code: "INVALID_OTP" });
+    expect(db.otpUpdateMany).not.toHaveBeenCalled();
   });
 
   it("marks a valid OTP used and issues a short-lived reset token", async () => {
