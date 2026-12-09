@@ -34,8 +34,8 @@ const envSchema = z.object({
   GEMINI_API_KEY: z.string().optional().default(""),
   OPENAI_API_KEY: z.string().optional().default(""),
   LLM_PROVIDER: z.enum(["gemini", "openai", "fake"]).default("gemini"),
-  LLM_MODEL: z.string().default("gemini-2.5-flash-lite"),
-  LLM_FALLBACK_MODEL: z.string().default("gemini-2.5-flash"),
+  LLM_MODEL: z.string().default("gemini-3.5-flash-lite"),
+  LLM_FALLBACK_MODEL: z.string().default("gemini-3.5-flash"),
   LLM_PROMPT_VERSION: z.string().default("quiz-v1"),
 }).superRefine((value, ctx) => {
   if (value.NODE_ENV !== "production") return;
