@@ -1,0 +1,37 @@
+import { Router } from "express";
+import { authMiddleware } from "../../middlewares/auth.middleware.js";
+import { validateBody } from "../../middlewares/validate.middleware.js";
+import { asyncHandler } from "../../utils/async-handler.js";
+import { createDocument, deleteDocument, getDocument, getPage, getStatus, listDocuments, processDocument } from "./documents.service.js";
+import { createDocumentSchema, documentParamsSchema, listDocumentsQuerySchema, pageParamsSchema } from "./documents.schemas.js";
+
+export const documentsRouter = Router();
+documentsRouter.use(authMiddleware);
+documentsRouter.post("/", validateBody(createDocumentSchema), asyncHandler(async (req, res) => {
+  res.status(201).json(await createDocument(req.userId!, req.body));
+}));
+documentsRouter.get("/", asyncHandler(async (req, res) => {
+  const { subjectId } = listDocumentsQuerySchema.parse(req.query);
+  res.json(await listDocuments(req.userId!, subjectId));
+}));
+documentsRouter.get("/:documentId", asyncHandler(async (req, res) => {
+  const { documentId } = documentParamsSchema.parse(req.params);
+  res.json(await getDocument(req.userId!, documentId));
+}));
+documentsRouter.post("/:documentId/process", asyncHandler(async (req, res) => {
+  const { documentId } = documentParamsSchema.parse(req.params);
+  res.status(202).json(await processDocument(req.userId!, documentId, req.requestId));
+}));
+documentsRouter.get("/:documentId/status", asyncHandler(async (req, res) => {
+  const { documentId } = documentParamsSchema.parse(req.params);
+  res.json(await getStatus(req.userId!, documentId));
+}));
+documentsRouter.get("/:documentId/pages/:pageNumber", asyncHandler(async (req, res) => {
+  const { documentId, pageNumber } = pageParamsSchema.parse(req.params);
+  res.json(await getPage(req.userId!, documentId, pageNumber));
+}));
+documentsRouter.delete("/:documentId", asyncHandler(async (req, res) => {
+  const { documentId } = documentParamsSchema.parse(req.params);
+  await deleteDocument(req.userId!, documentId);
+  res.status(204).send();
+}));
