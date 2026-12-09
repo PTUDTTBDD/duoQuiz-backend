@@ -1,0 +1,280 @@
+import { randomUUID } from "node:crypto";
+import { CopyObjectCommand, DeleteObjectCommand, DeleteObjectsCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
+import type { Job } from "bullmq";
+import request from "supertest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { FakeQuizGenerator } from "../../src/modules/quizzes/llm/quiz.generator.js";
+import type { GenerateQuizJobData } from "../../src/queues/queues.js";
+
+const runDb = process.env.RUN_BACKEND_DB_TEST === "1";
+const runS3 = process.env.RUN_BACKEND_S3_TEST === "1";
+
+const { createApp } = await import("../../src/app.js");
+const { env } = await import("../../src/config/env.js");
+const { prisma } = await import("../../src/config/prisma.js");
+const { s3Client } = await import("../../src/config/storage.js");
+const { documentQueue, quizQueue } = await import("../../src/queues/queues.js");
+const { cleanupOrphanUploadedObjects, DELETING_MARKER } = await import("../../src/modules/documents/documents.service.js");
+const { processQuizJob } = await import("../../src/modules/quizzes/quizzes.worker.js");
+const app = createApp();
+
+afterAll(async () => {
+  if (runDb || runS3) {
+    await Promise.all([documentQueue.close(), quizQueue.close()]);
+    await prisma.$disconnect();
+  }
+});
+
+describe.skipIf(!(runDb && runS3))("S1 on real MinIO + PostgreSQL: snapshot cleanup on reserve failure & crash sweeper", () => {
+  it("S1: deletes snapshot immediately if reserve fails, sweeps crashed orphan snapshots, and preserves active job snapshots", async () => {
+    const email = `s1-${randomUUID()}@example.com`;
+    const activeDocId = randomUUID();
+    const orphanSnapDocId = randomUUID();
+    const activeSnapKey = `users/${randomUUID()}/documents/${activeDocId}/snapshots/active-job.pdf`;
+    const orphanSnapKey = `users/${randomUUID()}/documents/${orphanSnapDocId}/snapshots/crashed-orphan.pdf`;
+    let docId: string | undefined;
+    let userId: string | undefined;
+
+    try {
+      const reg = await request(app).post("/api/v1/auth/register").send({ email, password: "password123" });
+      userId = reg.body.user.id as string;
+      const auth = { Authorization: `Bearer ${reg.body.accessToken}` };
+      const subj = await request(app).post("/api/v1/subjects").set(auth).send({ name: "S1 Snapshots" });
+      const subjectId = subj.body.subject.id as string;
+
+      // Case 1: Copy succeeds, then reserve transaction throws (simulate DB DELETING race or failure) -> snapshot deleted!
+      const pdfBytes = Buffer.from("%PDF-1.4\nS1_RESERVE_FAILURE_TEST");
+      const created = await request(app).post("/api/v1/documents").set(auth).send({
+        subjectId,
+        originalFilename: "s1-test.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: pdfBytes.length,
+      });
+      docId = created.body.document.id as string;
+      const storageKey = `users/${userId}/documents/${docId}/source.pdf`;
+      await s3Client.send(
+        new PutObjectCommand({ Bucket: env.S3_BUCKET, Key: storageKey, Body: pdfBytes, ContentType: "application/pdf" }),
+      );
+
+      // Deterministic interleaving: spy on s3Client.send to wait for real CopyObjectCommand completion
+      // BEFORE releasing the FOR UPDATE lock that marks the document DELETING!
+      let releaseLock!: () => void;
+      const lockHeld = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      let lockAcquired!: () => void;
+      const waitForLock = new Promise<void>((resolve) => {
+        lockAcquired = resolve;
+      });
+      let copyFinished!: () => void;
+      const waitForCopy = new Promise<void>((resolve) => {
+        copyFinished = resolve;
+      });
+      let copiedSnapshotKey: string | undefined;
+      let deletedSnapshotCount = 0;
+
+      const origSend = s3Client.send.bind(s3Client);
+      const sendSpy = vi.spyOn(s3Client, "send").mockImplementation((async (cmd: unknown) => {
+        const res = await origSend(cmd as never);
+        if (cmd instanceof CopyObjectCommand) {
+          copiedSnapshotKey = cmd.input.Key;
+          copyFinished();
+        } else if (cmd instanceof DeleteObjectsCommand && copiedSnapshotKey) {
+          if ((cmd.input.Delete?.Objects ?? []).some((o) => o.Key === copiedSnapshotKey)) {
+            deletedSnapshotCount += 1;
+          }
+        }
+        return res;
+      }) as typeof s3Client.send);
+
+      const txPromise = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM documents WHERE id = ${docId}::uuid FOR UPDATE`;
+        lockAcquired();
+        await lockHeld;
+        await tx.document.update({ where: { id: docId }, data: { errorCode: DELETING_MARKER } });
+      });
+
+      await waitForLock;
+      // Calling .then(...) eagerly starts the Supertest HTTP request immediately (Supertest is lazy until awaited/then'd)
+      const procPromise = request(app)
+        .post(`/api/v1/documents/${docId}/process`)
+        .set(auth)
+        .then((res) => res);
+
+      // Wait until CopyObjectCommand genuinely finishes on real MinIO, then mark DELETING & release lock
+      await waitForCopy;
+      releaseLock();
+
+      const [, procRes] = await Promise.all([txPromise, procPromise]);
+      sendSpy.mockRestore();
+
+      expect(copiedSnapshotKey).toContain("/snapshots/");
+      expect(procRes.status).toBe(409);
+      expect(procRes.body.error.code).toBe("DOCUMENT_DELETING");
+      expect(deletedSnapshotCount).toBe(1);
+
+      // Verify ZERO orphan snapshots remain under this document's snapshots/ prefix!
+      const listed = await s3Client.send(
+        new ListObjectsV2Command({ Bucket: env.S3_BUCKET, Prefix: `users/${userId}/documents/${docId}/snapshots/` }),
+      );
+      expect(listed.Contents ?? []).toHaveLength(0);
+
+      // Case 2: Sweeper deletes untracked crashed snapshot while preserving active QUEUED job snapshot!
+      await prisma.document.create({
+        data: {
+          id: activeDocId,
+          userId,
+          subjectId,
+          originalFilename: "active-queued.pdf",
+          storageKey: `users/${userId}/documents/${activeDocId}/source.pdf`,
+          mimeType: "application/pdf",
+          sizeBytes: 100,
+          status: "QUEUED",
+          processingJobs: { create: { status: "QUEUED", snapshotKey: activeSnapKey } },
+        },
+      });
+
+      await s3Client.send(new PutObjectCommand({ Bucket: env.S3_BUCKET, Key: activeSnapKey, Body: pdfBytes, ContentType: "application/pdf" }));
+      await s3Client.send(new PutObjectCommand({ Bucket: env.S3_BUCKET, Key: orphanSnapKey, Body: pdfBytes, ContentType: "application/pdf" }));
+
+      const swept = await cleanupOrphanUploadedObjects(new Date(Date.now() + 10_000), 0);
+      expect(swept).toBeGreaterThanOrEqual(1);
+
+      // Active snapshot MUST still exist; crashed orphan snapshot MUST be gone!
+      await expect(s3Client.send(new HeadObjectCommand({ Bucket: env.S3_BUCKET, Key: activeSnapKey }))).resolves.toBeTruthy();
+      await expect(s3Client.send(new HeadObjectCommand({ Bucket: env.S3_BUCKET, Key: orphanSnapKey }))).rejects.toThrow();
+    } finally {
+      if (docId && userId) {
+        await s3Client.send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: `users/${userId}/documents/${docId}/source.pdf` })).catch(() => undefined);
+      }
+      await s3Client.send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: activeSnapKey })).catch(() => undefined);
+      await s3Client.send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: orphanSnapKey })).catch(() => undefined);
+      await prisma.user.deleteMany({ where: { email } });
+    }
+  }, 60_000);
+});
+
+describe.skipIf(!runDb)("S2 on real PostgreSQL: coordinated document FOR UPDATE lock between Quiz Publish and DELETE", () => {
+  it("S2: serializes multi-document quiz publish with DELETE without deadlock and never publishes from DELETING source", async () => {
+    const email = `s2-${randomUUID()}@example.com`;
+    try {
+      const reg = await request(app).post("/api/v1/auth/register").send({ email, password: "password123" });
+      const userId = reg.body.user.id as string;
+      const auth = { Authorization: `Bearer ${reg.body.accessToken}` };
+      const subj = await request(app).post("/api/v1/subjects").set(auth).send({ name: "S2 Locking" });
+      const subjectId = subj.body.subject.id as string;
+
+      const doc1Id = randomUUID();
+      const doc2Id = randomUUID();
+
+      for (const [id, name] of [
+        [doc1Id, "doc1.pdf"],
+        [doc2Id, "doc2.pdf"],
+      ] as const) {
+        await prisma.document.create({
+          data: {
+            id,
+            userId,
+            subjectId,
+            originalFilename: name,
+            storageKey: `users/${userId}/documents/${id}/source.pdf`,
+            mimeType: "application/pdf",
+            sizeBytes: 1024,
+            sha256: id.replace(/-/g, "").padEnd(64, "a"),
+            pageCount: 1,
+            status: "READY",
+            processedAt: new Date(),
+            pages: {
+              create: {
+                pageNumber: 1,
+                width: 800,
+                height: 600,
+                imageStorageKey: `users/${userId}/documents/${id}/pages/r0/page-0001.webp`,
+                textCharCount: 120,
+                isSkipped: false,
+                chunks: {
+                  create: {
+                    documentId: id,
+                    chunkIndex: 0,
+                    elementType: "paragraph",
+                    content: `Content of ${name} for S2 locking verification.`,
+                    bbox: { x: 0.1, y: 0.1, width: 0.5, height: 0.1 },
+                    contentHash: "c".repeat(64),
+                  },
+                },
+              },
+            },
+          },
+        });
+      }
+
+      const quiz = await prisma.quizSet.create({
+        data: {
+          userId,
+          subjectId,
+          title: "S2 Multi-doc Quiz",
+          questionCount: 2,
+          difficulty: "medium",
+          documentSetHash: "d".repeat(64),
+          cacheKey: "e".repeat(64),
+          status: "GENERATING",
+          promptVersion: "quiz-v1",
+          documents: { create: [{ documentId: doc1Id }, { documentId: doc2Id }] },
+        },
+      });
+
+      // Controlled interleaving on real PostgreSQL:
+      // Hold FOR UPDATE lock on doc2 (simulating DELETE marking doc2 DELETING after worker passed initial chunk read),
+      // let processQuizJob block on the coordinated `SELECT ... FROM documents ORDER BY id ASC FOR UPDATE` lock,
+      // then commit DELETING and release lock -> worker MUST observe DELETING and transition quiz to FAILED_LLM!
+      let releaseDeleteTx!: () => void;
+      const holdDeleteTx = new Promise<void>((resolve) => {
+        releaseDeleteTx = resolve;
+      });
+      let deleteLockReady!: () => void;
+      const waitDeleteLock = new Promise<void>((resolve) => {
+        deleteLockReady = resolve;
+      });
+
+      const deleteTx = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM documents WHERE id = ${doc2Id}::uuid FOR UPDATE`;
+        deleteLockReady();
+        await holdDeleteTx;
+        await tx.document.update({ where: { id: doc2Id }, data: { errorCode: DELETING_MARKER } });
+      });
+
+      const job: Job<GenerateQuizJobData> = {
+        id: quiz.id,
+        attemptsMade: 0,
+        opts: { attempts: 2 },
+        data: { quizSetId: quiz.id, userId, documentIds: [doc2Id, doc1Id], questionCount: 2, difficulty: "medium" },
+      } as Job<GenerateQuizJobData>;
+
+      // Generator waits until DELETE holds doc2 lock (ensuring worker already passed initial chunk read!)
+      const coordinatedGen = new FakeQuizGenerator();
+      const origGen = coordinatedGen.generateQuiz.bind(coordinatedGen);
+      coordinatedGen.generateQuiz = async (input) => {
+        const res = await origGen(input);
+        await waitDeleteLock;
+        // Release DELETE 150ms after worker starts its publish transaction so worker genuinely blocks on FOR UPDATE
+        setTimeout(() => releaseDeleteTx(), 150);
+        return res;
+      };
+
+      await Promise.all([
+        deleteTx,
+        processQuizJob(job, { attempts: [{ generator: coordinatedGen, model: "fake-quiz-v1" }] }),
+      ]);
+
+      // Because DELETE won the document lock first, quiz MUST be FAILED_LLM with 0 published questions!
+      const finalQuiz = await prisma.quizSet.findUniqueOrThrow({
+        where: { id: quiz.id },
+        include: { questions: true },
+      });
+      expect(finalQuiz.status).toBe("FAILED_LLM");
+      expect(finalQuiz.questions).toHaveLength(0);
+    } finally {
+      await prisma.user.deleteMany({ where: { email } });
+    }
+  }, 60_000);
+});
