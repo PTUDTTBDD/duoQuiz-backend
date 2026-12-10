@@ -147,11 +147,15 @@ export async function processDocument(userId: string, id: string, requestId?: st
       return { document: view(d), queued: true };
     } catch {
       if (!claimed.bullmqJobId) {
-        const stillInQueue =
-          typeof documentQueue.getJob === "function"
-            ? await documentQueue.getJob(id).catch(() => null)
-            : null;
-        if (!stillInQueue) {
+        let confirmedAbsent = typeof documentQueue.getJob !== "function";
+        if (typeof documentQueue.getJob === "function") {
+          try {
+            confirmedAbsent = !(await documentQueue.getJob(id));
+          } catch {
+            confirmedAbsent = false; // Unknown Redis state — keep bullmqJobId claimed
+          }
+        }
+        if (confirmedAbsent) {
           await prisma.processingJob
             .updateMany({ where: { id: claimed.id, bullmqJobId: id, status: "QUEUED" }, data: { bullmqJobId: null } })
             .catch(() => undefined);
@@ -240,12 +244,17 @@ export async function processDocument(userId: string, id: string, requestId?: st
       { jobId: id },
     );
   } catch {
-    // Only roll back DB + snapshot if NO concurrent recovery or worker has claimed/enqueued this job
-    const jobNowInQueue =
-      typeof documentQueue.getJob === "function"
-        ? await documentQueue.getJob(id).catch(() => null)
-        : null;
-    if (!jobNowInQueue) {
+    // Only roll back DB + snapshot if Redis positively confirms the job is absent AND no concurrent recovery/worker claimed it.
+    // If getJob() throws, job presence is unknown (Redis may have accepted it before dropping the response) -> preserve state & snapshot.
+    let confirmedAbsent = typeof documentQueue.getJob !== "function";
+    if (typeof documentQueue.getJob === "function") {
+      try {
+        confirmedAbsent = !(await documentQueue.getJob(id));
+      } catch {
+        confirmedAbsent = false;
+      }
+    }
+    if (confirmedAbsent) {
       const rolledBack = await prisma.$transaction(async (tx) => {
         if (typeof tx.$queryRaw === "function") {
           await tx.$queryRaw`SELECT id FROM documents WHERE id = ${id}::uuid AND user_id = ${userId}::uuid FOR UPDATE`;

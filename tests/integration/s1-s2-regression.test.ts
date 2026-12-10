@@ -378,4 +378,115 @@ describe.skipIf(!runDb)("S2 on real PostgreSQL: coordinated document FOR UPDATE 
       await prisma.user.deleteMany({ where: { email } });
     }
   }, 60_000);
+
+  it("P2-1b: preserves QUEUED/ProcessingJob/snapshot (and Quiz GENERATING) when add() drops response AND getJob() throws Redis error", async () => {
+    const email = `p2-unknown-redis-${randomUUID()}@example.com`;
+    let docId: string | undefined;
+    let userId: string | undefined;
+    let snapshotKey: string | undefined;
+
+    try {
+      const reg = await request(app).post("/api/v1/auth/register").send({ email, password: "password123" });
+      userId = reg.body.user.id as string;
+      const auth = { Authorization: `Bearer ${reg.body.accessToken}` };
+      const subj = await request(app).post("/api/v1/subjects").set(auth).send({ name: "P2 Unknown Redis" });
+      const subjectId = subj.body.subject.id as string;
+
+      // 1) Document enqueue: Redis actually accepts the job, client drops response (add throws), and getJob() also throws
+      const pdfBytes = Buffer.from("%PDF-1.4\nP2_UNKNOWN_GETJOB_TEST");
+      const created = await request(app).post("/api/v1/documents").set(auth).send({
+        subjectId,
+        originalFilename: "p2-unknown.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: pdfBytes.length,
+      });
+      docId = created.body.document.id as string;
+      const storageKey = `users/${userId}/documents/${docId}/source.pdf`;
+      await s3Client.send(
+        new PutObjectCommand({ Bucket: env.S3_BUCKET, Key: storageKey, Body: pdfBytes, ContentType: "application/pdf" }),
+      );
+
+      const realAdd = documentQueue.add.bind(documentQueue);
+      const addSpy = vi.spyOn(documentQueue, "add").mockImplementationOnce(async (...args) => {
+        await realAdd(...args); // Job genuinely persisted in Redis as waiting
+        throw new Error("Simulated dropped response after Redis accepted job");
+      });
+      const getJobSpy = vi.spyOn(documentQueue, "getJob").mockRejectedValueOnce(new Error("Simulated Redis read timeout"));
+
+      const docRes = await request(app).post(`/api/v1/documents/${docId}/process`).set(auth);
+      addSpy.mockRestore();
+      getJobSpy.mockRestore();
+      expect(docRes.status).toBe(503);
+
+      // Verify Redis job exists, DB stayed QUEUED, ProcessingJob & MinIO snapshot are preserved!
+      const redisJob = await documentQueue.getJob(docId);
+      expect(redisJob).toBeTruthy();
+      expect((await prisma.document.findUniqueOrThrow({ where: { id: docId } })).status).toBe("QUEUED");
+      const pj = await prisma.processingJob.findFirst({ where: { documentId: docId } });
+      expect(pj).toBeTruthy();
+      snapshotKey = pj?.snapshotKey ?? undefined;
+      expect(snapshotKey).toBeTruthy();
+      if (runS3 && snapshotKey) {
+        await expect(s3Client.send(new HeadObjectCommand({ Bucket: env.S3_BUCKET, Key: snapshotKey }))).resolves.toBeTruthy();
+      }
+
+      // 2) Quiz enqueue: add() throws AND getJob() throws -> QuizSet MUST stay GENERATING (not FAILED_LLM)
+      await prisma.document.update({
+        where: { id: docId },
+        data: {
+          status: "READY",
+          sha256: docId.replace(/-/g, "").padEnd(64, "9"),
+          pageCount: 1,
+          processedAt: new Date(),
+          pages: {
+            create: {
+              pageNumber: 1,
+              width: 800,
+              height: 600,
+              imageStorageKey: `users/${userId}/documents/${docId}/pages/r0/page-0001.webp`,
+              textCharCount: 100,
+              isSkipped: false,
+              chunks: {
+                create: {
+                  documentId: docId,
+                  chunkIndex: 0,
+                  elementType: "paragraph",
+                  content: "Sample text for P2-1b unknown Redis getJob error test.",
+                  bbox: { x: 0.1, y: 0.1, width: 0.5, height: 0.1 },
+                  contentHash: "a".repeat(64),
+                },
+              },
+            },
+          },
+        },
+      });
+
+      const quizAddSpy = vi.spyOn(quizQueue, "add").mockRejectedValueOnce(new Error("Simulated dropped quiz enqueue"));
+      const quizGetSpy = vi.spyOn(quizQueue, "getJob").mockRejectedValueOnce(new Error("Simulated quiz Redis read timeout"));
+
+      const quizRes = await request(app).post("/api/v1/quizzes/generate").set(auth).send({
+        subjectId,
+        documentIds: [docId],
+        questionCount: 2,
+        difficulty: "medium",
+      });
+      quizAddSpy.mockRestore();
+      quizGetSpy.mockRestore();
+      expect(quizRes.status).toBe(503);
+
+      const createdQuiz = await prisma.quizSet.findFirstOrThrow({ where: { userId, subjectId } });
+      expect(createdQuiz.status).toBe("GENERATING");
+    } finally {
+      if (docId) {
+        await documentQueue.getJob(docId).then((j) => j?.remove()).catch(() => undefined);
+      }
+      if (docId && userId) {
+        await s3Client.send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: `users/${userId}/documents/${docId}/source.pdf` })).catch(() => undefined);
+      }
+      if (snapshotKey) {
+        await s3Client.send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: snapshotKey })).catch(() => undefined);
+      }
+      await prisma.user.deleteMany({ where: { email } });
+    }
+  }, 60_000);
 });

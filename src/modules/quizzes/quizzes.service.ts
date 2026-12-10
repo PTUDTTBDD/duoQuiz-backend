@@ -239,11 +239,16 @@ export async function generateQuiz(
       { jobId: quizSetId },
     );
   } catch {
-    const jobNowInQueue =
-      typeof quizQueue.getJob === "function"
-        ? await quizQueue.getJob(quizSetId).catch(() => null)
-        : null;
-    if (!jobNowInQueue) {
+    // Only mark FAILED_LLM if Redis positively confirms the job is absent; if getJob() throws, preserve GENERATING for worker/reconciler
+    let confirmedAbsent = typeof quizQueue.getJob !== "function";
+    if (typeof quizQueue.getJob === "function") {
+      try {
+        confirmedAbsent = !(await quizQueue.getJob(quizSetId));
+      } catch {
+        confirmedAbsent = false;
+      }
+    }
+    if (confirmedAbsent) {
       await prisma.quizSet.updateMany({
         where: { id: quizSetId, status: "GENERATING", coalescedRequestCount: 0 },
         data: { status: "FAILED_LLM" },
