@@ -97,11 +97,37 @@ export async function processDocument(userId: string, id: string, requestId?: st
     if (existingJob) {
       return { document: view(d), queued: false };
     }
-    const latestJob = await prisma.processingJob.findFirst({
-      where: { documentId: id },
-      orderBy: { createdAt: "desc" },
-      select: { id: true, expectedEtag: true, snapshotKey: true },
+
+    // Claim recovery under FOR UPDATE lock so a failing concurrent enqueue rollback cannot delete this job/snapshot
+    const claimed = await prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM documents WHERE id = ${id}::uuid AND user_id = ${userId}::uuid FOR UPDATE`;
+      }
+      const lockedDoc = await tx.document.findFirst({ where: { id, userId }, select: { status: true, errorCode: true } });
+      if (!lockedDoc || lockedDoc.errorCode === DELETING_MARKER || lockedDoc.status !== "QUEUED") {
+        return null;
+      }
+      const latestJob = await tx.processingJob.findFirst({
+        where: { documentId: id },
+        orderBy: { createdAt: "desc" },
+        select: { id: true, expectedEtag: true, snapshotKey: true, bullmqJobId: true, status: true },
+      });
+      if (!latestJob || latestJob.status !== "QUEUED") {
+        return null;
+      }
+      if (!latestJob.bullmqJobId) {
+        await tx.processingJob.updateMany({
+          where: { id: latestJob.id, bullmqJobId: null, status: "QUEUED" },
+          data: { bullmqJobId: id },
+        });
+      }
+      return latestJob;
     });
+
+    if (!claimed) {
+      return { document: view(await owned(userId, id)), queued: false };
+    }
+
     try {
       const recovered = await documentQueue.add(
         "PROCESS_DOCUMENT",
@@ -109,17 +135,28 @@ export async function processDocument(userId: string, id: string, requestId?: st
           documentId: id,
           userId,
           storageKey: d.storageKey,
-          snapshotKey: latestJob?.snapshotKey ?? undefined,
-          expectedEtag: latestJob?.expectedEtag ?? undefined,
+          snapshotKey: claimed.snapshotKey ?? undefined,
+          expectedEtag: claimed.expectedEtag ?? undefined,
           requestId,
         },
         { jobId: id },
       );
-      if (latestJob) {
-        await prisma.processingJob.update({ where: { id: latestJob.id }, data: { bullmqJobId: recovered.id } });
+      if (recovered.id && recovered.id !== id) {
+        await prisma.processingJob.updateMany({ where: { id: claimed.id }, data: { bullmqJobId: recovered.id } });
       }
       return { document: view(d), queued: true };
     } catch {
+      if (!claimed.bullmqJobId) {
+        const stillInQueue =
+          typeof documentQueue.getJob === "function"
+            ? await documentQueue.getJob(id).catch(() => null)
+            : null;
+        if (!stillInQueue) {
+          await prisma.processingJob
+            .updateMany({ where: { id: claimed.id, bullmqJobId: id, status: "QUEUED" }, data: { bullmqJobId: null } })
+            .catch(() => undefined);
+        }
+      }
       throw new AppError(503, "QUEUE_UNAVAILABLE", "Hàng đợi xử lý tạm thời không khả dụng.");
     }
   }
@@ -203,14 +240,30 @@ export async function processDocument(userId: string, id: string, requestId?: st
       { jobId: id },
     );
   } catch {
-    await prisma.$transaction(async (tx) => {
-      await tx.processingJob.delete({ where: { id: processingJobId } });
-      await tx.document.updateMany({ where: { id, userId, status: "QUEUED" }, data: { status: "UPLOADED" } });
-    });
-    await deleteSingleObjectSafe(snapshotKey);
+    // Only roll back DB + snapshot if NO concurrent recovery or worker has claimed/enqueued this job
+    const jobNowInQueue =
+      typeof documentQueue.getJob === "function"
+        ? await documentQueue.getJob(id).catch(() => null)
+        : null;
+    if (!jobNowInQueue) {
+      const rolledBack = await prisma.$transaction(async (tx) => {
+        if (typeof tx.$queryRaw === "function") {
+          await tx.$queryRaw`SELECT id FROM documents WHERE id = ${id}::uuid AND user_id = ${userId}::uuid FOR UPDATE`;
+        }
+        const removed = await tx.processingJob.deleteMany({
+          where: { id: processingJobId, bullmqJobId: null, status: "QUEUED" },
+        });
+        if (removed.count !== 1) return false;
+        await tx.document.updateMany({ where: { id, userId, status: "QUEUED" }, data: { status: "UPLOADED" } });
+        return true;
+      });
+      if (rolledBack) {
+        await deleteSingleObjectSafe(snapshotKey);
+      }
+    }
     throw new AppError(503, "QUEUE_UNAVAILABLE", "Hàng đợi xử lý tạm thời không khả dụng.");
   }
-  await prisma.processingJob.update({ where: { id: processingJobId }, data: { bullmqJobId: job.id } });
+  await prisma.processingJob.updateMany({ where: { id: processingJobId, bullmqJobId: null }, data: { bullmqJobId: job.id } });
   return { document: view(await owned(userId, id)), queued: true };
 }
 

@@ -45,8 +45,15 @@ export async function reconcileStuckJobs(now: Date = new Date()): Promise<void> 
     } catch {
       continue; // R4: Redis lookup failed; do not assume job is missing
     }
-    const state = existingJob ? await existingJob.getState().catch(() => "unknown") : null;
-    if (state === "active" || state === "waiting" || state === "delayed") continue;
+    let state: string | null = null;
+    if (existingJob) {
+      try {
+        state = await existingJob.getState();
+      } catch {
+        continue; // Redis error reading job state; skip this reconcile tick instead of falsely failing
+      }
+    }
+    if (state === "active" || state === "waiting" || state === "delayed" || state === "unknown") continue;
 
     if (processingStartedAt < failBefore || state === "failed") {
       await markDocumentJobFailed(doc.id);
@@ -86,8 +93,15 @@ export async function reconcileStuckJobs(now: Date = new Date()): Promise<void> 
     } catch {
       continue; // R4: Redis lookup failed; skip until Redis recovers
     }
-    const state = existingJob ? await existingJob.getState().catch(() => "unknown") : null;
-    if (state === "active" || state === "waiting" || state === "delayed") continue;
+    let state: string | null = null;
+    if (existingJob) {
+      try {
+        state = await existingJob.getState();
+      } catch {
+        continue; // Redis error reading job state; skip this reconcile tick instead of falsely failing
+      }
+    }
+    if (state === "active" || state === "waiting" || state === "delayed" || state === "unknown") continue;
 
     const hasValidDocs =
       quiz.documents.length > 0 &&

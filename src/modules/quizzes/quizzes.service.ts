@@ -239,10 +239,16 @@ export async function generateQuiz(
       { jobId: quizSetId },
     );
   } catch {
-    await prisma.quizSet.updateMany({
-      where: { id: quizSetId, status: "GENERATING" },
-      data: { status: "FAILED_LLM" },
-    });
+    const jobNowInQueue =
+      typeof quizQueue.getJob === "function"
+        ? await quizQueue.getJob(quizSetId).catch(() => null)
+        : null;
+    if (!jobNowInQueue) {
+      await prisma.quizSet.updateMany({
+        where: { id: quizSetId, status: "GENERATING", coalescedRequestCount: 0 },
+        data: { status: "FAILED_LLM" },
+      });
+    }
     throw new AppError(503, "QUEUE_UNAVAILABLE", "Hàng đợi sinh quiz tạm thời không khả dụng.");
   }
 

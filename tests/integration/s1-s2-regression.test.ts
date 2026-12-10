@@ -14,6 +14,7 @@ const { env } = await import("../../src/config/env.js");
 const { prisma } = await import("../../src/config/prisma.js");
 const { s3Client } = await import("../../src/config/storage.js");
 const { documentQueue, quizQueue } = await import("../../src/queues/queues.js");
+const { reconcileStuckJobs } = await import("../../src/queues/reconcile.js");
 const { cleanupOrphanUploadedObjects, DELETING_MARKER } = await import("../../src/modules/documents/documents.service.js");
 const { processQuizJob } = await import("../../src/modules/quizzes/quizzes.worker.js");
 const app = createApp();
@@ -274,6 +275,106 @@ describe.skipIf(!runDb)("S2 on real PostgreSQL: coordinated document FOR UPDATE 
       expect(finalQuiz.status).toBe("FAILED_LLM");
       expect(finalQuiz.questions).toHaveLength(0);
     } finally {
+      await prisma.user.deleteMany({ where: { email } });
+    }
+  }, 60_000);
+
+  it("P2-1 & P2-2: enqueue rollback preserves concurrently recovered job/snapshot, and reconcile skips jobs when getState() errors", async () => {
+    const email = `p2-fixes-${randomUUID()}@example.com`;
+    let docId: string | undefined;
+    let userId: string | undefined;
+    let snapshotKey: string | undefined;
+
+    try {
+      const reg = await request(app).post("/api/v1/auth/register").send({ email, password: "password123" });
+      userId = reg.body.user.id as string;
+      const auth = { Authorization: `Bearer ${reg.body.accessToken}` };
+      const subj = await request(app).post("/api/v1/subjects").set(auth).send({ name: "P2 Fixes" });
+      const subjectId = subj.body.subject.id as string;
+
+      // P2-1: Request A reserves doc & starts enqueue; concurrent real Request B recovers & enqueues;
+      // Request A's add() then fails (and even if getJob returns undefined, FOR UPDATE + bullmqJobId guard
+      // MUST preserve ProcessingJob, QUEUED status, and MinIO snapshot).
+      const pdfBytes = Buffer.from("%PDF-1.4\nP2_ROLLBACK_PRESERVE_TEST");
+      const created = await request(app).post("/api/v1/documents").set(auth).send({
+        subjectId,
+        originalFilename: "p2-test.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: pdfBytes.length,
+      });
+      docId = created.body.document.id as string;
+      const storageKey = `users/${userId}/documents/${docId}/source.pdf`;
+      await s3Client.send(
+        new PutObjectCommand({ Bucket: env.S3_BUCKET, Key: storageKey, Body: pdfBytes, ContentType: "application/pdf" }),
+      );
+
+      let resBStatus: number | undefined;
+      const getJobSpy = vi.spyOn(documentQueue, "getJob").mockResolvedValue(undefined);
+      const addSpy = vi
+        .spyOn(documentQueue, "add")
+        .mockImplementationOnce(async () => {
+          // Request A's enqueue is in-flight; invoke real Request B recovery endpoint concurrently
+          const pj = await prisma.processingJob.findFirstOrThrow({ where: { documentId: docId } });
+          snapshotKey = pj.snapshotKey ?? undefined;
+          const resB = await request(app).post(`/api/v1/documents/${docId}/process`).set(auth);
+          resBStatus = resB.status;
+          throw new Error("Simulated Request A timeout after Request B recovered");
+        })
+        .mockResolvedValueOnce({ id: docId } as never);
+
+      const resA = await request(app).post(`/api/v1/documents/${docId}/process`).set(auth);
+      addSpy.mockRestore();
+      getJobSpy.mockRestore();
+      expect(resBStatus).toBe(202);
+      expect(resA.status).toBe(503);
+
+      // Verify Document stayed QUEUED, ProcessingJob still exists with bullmqJobId, and snapshot still exists on MinIO!
+      const docAfter = await prisma.document.findUniqueOrThrow({ where: { id: docId } });
+      expect(docAfter.status).toBe("QUEUED");
+      const pjAfter = await prisma.processingJob.findFirst({ where: { documentId: docId } });
+      expect(pjAfter?.bullmqJobId).toBe(docId);
+      expect(snapshotKey).toBeTruthy();
+      if (runS3 && snapshotKey) {
+        await expect(s3Client.send(new HeadObjectCommand({ Bucket: env.S3_BUCKET, Key: snapshotKey }))).resolves.toBeTruthy();
+      }
+
+      // P2-2: Reconciler skips jobs older than 15m when Redis getState() fails instead of marking FAILED
+      const oldTime = new Date(Date.now() - 20 * 60 * 1000);
+      await prisma.processingJob.update({ where: { id: pjAfter!.id }, data: { createdAt: oldTime } });
+      const oldQuiz = await prisma.quizSet.create({
+        data: {
+          userId,
+          subjectId,
+          title: "Old Running Quiz",
+          questionCount: 2,
+          difficulty: "medium",
+          documentSetHash: "f".repeat(64),
+          cacheKey: "0".repeat(64),
+          status: "GENERATING",
+          promptVersion: "quiz-v1",
+          createdAt: oldTime,
+          documents: { create: { documentId: docId } },
+        },
+      });
+
+      const brokenStateJob = { getState: () => Promise.reject(new Error("Redis timeout")) };
+      const docGetSpy = vi.spyOn(documentQueue, "getJob").mockResolvedValue(brokenStateJob as never);
+      const quizGetSpy = vi.spyOn(quizQueue, "getJob").mockResolvedValue(brokenStateJob as never);
+
+      await reconcileStuckJobs(new Date());
+
+      docGetSpy.mockRestore();
+      quizGetSpy.mockRestore();
+
+      expect((await prisma.document.findUniqueOrThrow({ where: { id: docId } })).status).toBe("QUEUED");
+      expect((await prisma.quizSet.findUniqueOrThrow({ where: { id: oldQuiz.id } })).status).toBe("GENERATING");
+    } finally {
+      if (docId && userId) {
+        await s3Client.send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: `users/${userId}/documents/${docId}/source.pdf` })).catch(() => undefined);
+      }
+      if (snapshotKey) {
+        await s3Client.send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: snapshotKey })).catch(() => undefined);
+      }
       await prisma.user.deleteMany({ where: { email } });
     }
   }, 60_000);
