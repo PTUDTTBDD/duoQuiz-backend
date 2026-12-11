@@ -8,6 +8,9 @@ export interface ProcessDocumentJobData {
   documentId: string;
   userId: string;
   storageKey: string;
+  snapshotKey?: string;
+  expectedEtag?: string;
+  requestId?: string;
 }
 
 export interface GenerateQuizJobData {
@@ -15,6 +18,8 @@ export interface GenerateQuizJobData {
   userId: string;
   documentIds: string[];
   questionCount: number;
+  difficulty: string;
+  requestId?: string;
 }
 
 const connection = { url: env.REDIS_URL };

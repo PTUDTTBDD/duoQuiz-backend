@@ -34,9 +34,19 @@ const envSchema = z.object({
   GEMINI_API_KEY: z.string().optional().default(""),
   OPENAI_API_KEY: z.string().optional().default(""),
   LLM_PROVIDER: z.enum(["gemini", "openai", "fake"]).default("gemini"),
-  LLM_MODEL: z.string().default("gemini-2.5-flash-lite"),
-  LLM_FALLBACK_MODEL: z.string().default("gemini-2.5-flash"),
+  LLM_MODEL: z.string().default("gemini-3.5-flash-lite"),
+  LLM_FALLBACK_MODEL: z.string().default("gemini-3.5-flash"),
   LLM_PROMPT_VERSION: z.string().default("quiz-v1"),
+}).superRefine((value, ctx) => {
+  if (value.NODE_ENV !== "production") return;
+  for (const key of ["JWT_ACCESS_SECRET", "JWT_REFRESH_SECRET"] as const) {
+    if (value[key].length < 32 || value[key].startsWith("change_me_")) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: "Cần secret ngẫu nhiên tối thiểu 32 ký tự ở production." });
+    }
+  }
+  if (value.JWT_ACCESS_SECRET === value.JWT_REFRESH_SECRET) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["JWT_REFRESH_SECRET"], message: "Refresh secret phải khác Access secret." });
+  }
 });
 
 export const env = envSchema.parse(process.env);

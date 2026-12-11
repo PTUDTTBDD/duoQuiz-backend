@@ -1,4 +1,5 @@
 import { env } from "../config/env.js";
+import { UnrecoverableError } from "bullmq";
 
 export interface DoclingParseRequest {
   document_id: string;
@@ -41,17 +42,20 @@ export interface DoclingParseResponse {
 }
 
 export async function callDoclingParse(
-  payload: DoclingParseRequest
+  payload: DoclingParseRequest,
+  requestId?: string,
 ): Promise<DoclingParseResponse> {
   const response = await fetch(`${env.DOCLING_SERVICE_URL}/internal/parse`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(requestId ? { "x-request-id": requestId } : {}) },
     body: JSON.stringify(payload),
   });
 
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Docling service failed (${response.status}): ${text}`);
+    if (response.status >= 400 && response.status < 500) {
+      throw new UnrecoverableError(`Docling rejected PDF (${response.status})`);
+    }
+    throw new Error(`Docling service failed (${response.status})`);
   }
 
   return (await response.json()) as DoclingParseResponse;
