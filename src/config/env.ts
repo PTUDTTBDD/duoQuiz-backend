@@ -27,6 +27,11 @@ const envSchema = z.object({
   EMAIL_FROM: z.string().default("noreply@duoquiz.app"),
   S3_ENDPOINT: z.string().default("http://localhost:9000"),
   S3_PUBLIC_ENDPOINT: z.string().default("http://10.0.2.2:9000"),
+  S3_REGION: z.string().min(1).default("auto"),
+  S3_FORCE_PATH_STYLE: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v === "true"),
   S3_BUCKET: z.string().default("duoquiz-media"),
   S3_ACCESS_KEY: z.string().default("minioadmin"),
   S3_SECRET_KEY: z.string().default("minioadmin"),

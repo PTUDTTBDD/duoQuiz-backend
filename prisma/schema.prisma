@@ -180,14 +180,16 @@ model DocumentPage {
 }
 
 model DocumentChunk {
-  id          String @id @default(uuid()) @db.Uuid
-  documentId  String @map("document_id") @db.Uuid
-  pageId      String @map("page_id") @db.Uuid
-  chunkIndex  Int    @map("chunk_index")
-  elementType String @map("element_type")
-  content     String
-  bbox        Json?
-  contentHash String @map("content_hash") @db.VarChar(64)
+  id              String  @id @default(uuid()) @db.Uuid
+  documentId      String  @map("document_id") @db.Uuid
+  pageId          String  @map("page_id") @db.Uuid
+  chunkIndex      Int     @map("chunk_index")
+  elementType     String  @map("element_type")
+  content         String
+  bbox            Json?
+  imageStorageKey String? @map("image_storage_key")
+  metadata        Json?
+  contentHash     String  @map("content_hash") @db.VarChar(64)
 
   document        Document         @relation(fields: [documentId], references: [id], onDelete: Cascade)
   page            DocumentPage     @relation(fields: [pageId], references: [id], onDelete: Cascade)
