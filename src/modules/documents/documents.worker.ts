@@ -9,6 +9,7 @@ import { s3Client } from "../../config/storage.js";
 import { callDoclingParse } from "../../integrations/docling.client.js";
 import type { ProcessDocumentJobData } from "../../queues/queues.js";
 import { DELETING_MARKER, notDeletingFilter } from "./documents.service.js";
+import { clearLiveDocumentProgress, setLiveDocumentProgress } from "./document-progress.js";
 import { doclingResponseSchema } from "./documents.worker.schemas.js";
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
@@ -127,6 +128,14 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
       data: { status: "RUNNING", attempts: job.attemptsMade + 1, startedAt: new Date() },
     });
 
+    await setLiveDocumentProgress(documentId, {
+      percent: 2,
+      stage: "PREPARING",
+      stageLabel: "Worker đã nhận tài liệu, đang chuẩn bị bản sao PDF...",
+      processedPages: 0,
+      totalPages: 0,
+    });
+
     // R2/R3: Resolve or create an immutable server-only PDF snapshot so both hash and Docling parse read identical bytes
     let expectedEtag = job.data.expectedEtag;
     if (!activeSnapshotKey) {
@@ -164,7 +173,14 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
         job.data.requestId,
       ),
     );
-    parsedImageKeys = parsed.pages.map((p) => p.image_storage_key);
+    parsedImageKeys = [
+      ...parsed.pages.map((p) => p.image_storage_key),
+      ...parsed.pages.flatMap((p) =>
+        p.chunks
+          .map((c) => c.image_storage_key)
+          .filter((key): key is string => typeof key === "string" && key.length > 0),
+      ),
+    ];
 
     const expectedPrefix = `${runPreviewPrefix}/`;
     if (
@@ -172,6 +188,9 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
       parsed.page_count !== parsed.pages.length ||
       parsed.page_count < 1 ||
       parsed.pages.some((p) => !p.image_storage_key.startsWith(expectedPrefix)) ||
+      parsed.pages.some((p) =>
+        p.chunks.some((c) => typeof c.image_storage_key === "string" && !c.image_storage_key.startsWith(expectedPrefix)),
+      ) ||
       parsed.skipped_pages.some((s) => !parsed.pages.some((p) => p.page_number === s.page_number && p.is_skipped))
     ) {
       throw new Error("Invalid Docling response");
@@ -179,6 +198,7 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
 
     // H3 / R1 / H5: Acquire FOR UPDATE lock inside publish transaction; never overwrite READY or deleted document
     let published = false;
+    const supersededObjectKeys: string[] = [];
     await prisma.$transaction(
       async (tx) => {
         if (typeof tx.$queryRaw === "function") {
@@ -190,6 +210,28 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
         });
         if (!current || current.errorCode === DELETING_MARKER || current.status === "READY") {
           return;
+        }
+
+        const [oldPages, oldChunks] = await Promise.all([
+          typeof tx.documentPage.findMany === "function"
+            ? tx.documentPage.findMany({ where: { documentId }, select: { imageStorageKey: true } })
+            : Promise.resolve([]),
+          typeof tx.documentChunk.findMany === "function"
+            ? tx.documentChunk.findMany({
+                where: { documentId, imageStorageKey: { not: null } },
+                select: { imageStorageKey: true },
+              })
+            : Promise.resolve([]),
+        ]);
+        for (const oldPage of oldPages) {
+          if (oldPage.imageStorageKey && !oldPage.imageStorageKey.startsWith(expectedPrefix)) {
+            supersededObjectKeys.push(oldPage.imageStorageKey);
+          }
+        }
+        for (const oldChunk of oldChunks) {
+          if (oldChunk.imageStorageKey && !oldChunk.imageStorageKey.startsWith(expectedPrefix)) {
+            supersededObjectKeys.push(oldChunk.imageStorageKey);
+          }
         }
 
         await tx.documentChunk.deleteMany({ where: { documentId } });
@@ -217,6 +259,8 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
                 content: c.content,
                 contentHash: c.content_hash,
                 bbox: c.bbox ?? Prisma.JsonNull,
+                imageStorageKey: c.image_storage_key ?? null,
+                metadata: (c.metadata as Prisma.InputJsonValue | undefined) ?? Prisma.JsonNull,
               },
             });
           }
@@ -236,6 +280,21 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
       await cleanupRunPrefix(runPreviewPrefix, parsedImageKeys);
     } else {
       await deleteSnapshotObject(activeSnapshotKey);
+      await clearLiveDocumentProgress(documentId);
+      // Clean up superseded page/asset objects from a previous run after force re-parse succeeds
+      const uniqueOldKeys = [...new Set(supersededObjectKeys)].filter((k) =>
+        k.startsWith(`users/${userId}/documents/${documentId}/pages/`),
+      );
+      for (let i = 0; i < uniqueOldKeys.length; i += 1000) {
+        await s3Client
+          .send(
+            new DeleteObjectsCommand({
+              Bucket: env.S3_BUCKET,
+              Delete: { Objects: uniqueOldKeys.slice(i, i + 1000).map((Key) => ({ Key })) },
+            }),
+          )
+          .catch(() => undefined);
+      }
     }
     if (createdLocalSnapshotKey && createdLocalSnapshotKey !== activeSnapshotKey) {
       await deleteSnapshotObject(createdLocalSnapshotKey);
@@ -249,6 +308,7 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
     if (final) {
       await markDocumentJobFailed(documentId);
       await deleteSnapshotObject(activeSnapshotKey);
+      await clearLiveDocumentProgress(documentId);
     } else {
       await prisma.document.updateMany({
         where: { id: documentId, status: { not: "READY" }, ...notDeletingFilter },

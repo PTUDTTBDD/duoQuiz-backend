@@ -3,7 +3,7 @@ import { authMiddleware } from "../../middlewares/auth.middleware.js";
 import { validateBody } from "../../middlewares/validate.middleware.js";
 import { asyncHandler } from "../../utils/async-handler.js";
 import { createDocument, deleteDocument, getDocument, getPage, getStatus, listDocuments, processDocument } from "./documents.service.js";
-import { createDocumentSchema, documentParamsSchema, listDocumentsQuerySchema, pageParamsSchema } from "./documents.schemas.js";
+import { createDocumentSchema, documentParamsSchema, listDocumentsQuerySchema, pageParamsSchema, processDocumentQuerySchema } from "./documents.schemas.js";
 
 export const documentsRouter = Router();
 documentsRouter.use(authMiddleware);
@@ -20,7 +20,8 @@ documentsRouter.get("/:documentId", asyncHandler(async (req, res) => {
 }));
 documentsRouter.post("/:documentId/process", asyncHandler(async (req, res) => {
   const { documentId } = documentParamsSchema.parse(req.params);
-  res.status(202).json(await processDocument(req.userId!, documentId, req.requestId));
+  const { force } = processDocumentQuerySchema.parse(req.query);
+  res.status(202).json(await processDocument(req.userId!, documentId, req.requestId, { force }));
 }));
 documentsRouter.get("/:documentId/status", asyncHandler(async (req, res) => {
   const { documentId } = documentParamsSchema.parse(req.params);

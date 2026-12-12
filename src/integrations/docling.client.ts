@@ -17,10 +17,12 @@ export interface DoclingNormalizedBBox {
 
 export interface DoclingChunk {
   chunk_index: number;
-  element_type: "paragraph" | "list" | "table" | "ocr_text";
+  element_type: "paragraph" | "heading" | "list" | "table" | "figure" | "formula" | "ocr_text";
   content: string;
   bbox: DoclingNormalizedBBox | null;
   content_hash: string;
+  image_storage_key?: string | null;
+  metadata?: Record<string, unknown> | null;
 }
 
 export interface DoclingPage {

@@ -9,3 +9,6 @@ export const createDocumentSchema = z.object({
 export const documentParamsSchema = z.object({ documentId: z.string().uuid() });
 export const pageParamsSchema = documentParamsSchema.extend({ pageNumber: z.coerce.number().int().positive() });
 export const listDocumentsQuerySchema = z.object({ subjectId: z.string().uuid().optional() }).strict();
+export const processDocumentQuerySchema = z.object({
+  force: z.enum(["true", "false"]).optional().transform((value) => value === "true"),
+}).strict();

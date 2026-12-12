@@ -9,6 +9,7 @@ import { AppError } from "../../utils/errors.js";
 import { logger } from "../../utils/logger.js";
 import type { z } from "zod";
 import type { createDocumentSchema } from "./documents.schemas.js";
+import { clearLiveDocumentProgress, getLiveDocumentProgress } from "./document-progress.js";
 
 const maxBytes = 25 * 1024 * 1024;
 export const DELETING_MARKER = "DELETING";
@@ -74,11 +75,40 @@ export async function listDocuments(userId: string, subjectId?: string) {
 
 export async function getDocument(userId: string, id: string) {
   const d = await owned(userId, id);
-  const pages = await prisma.documentPage.findMany({ where: { documentId: id }, orderBy: { pageNumber: "asc" }, select: { pageNumber: true, isSkipped: true, skipReason: true } });
+  const rawPages = await prisma.documentPage.findMany({
+    where: { documentId: id },
+    orderBy: { pageNumber: "asc" },
+    select: { pageNumber: true, width: true, height: true, imageStorageKey: true, isSkipped: true, skipReason: true },
+  });
+  const pages = await Promise.all(
+    rawPages.map(async (page) => {
+      const imageUrl = page.imageStorageKey
+        ? await getSignedUrl(
+            s3PublicClient,
+            new GetObjectCommand({ Bucket: env.S3_BUCKET, Key: page.imageStorageKey }),
+            { expiresIn: 900 },
+          )
+        : null;
+      return {
+        pageNumber: page.pageNumber,
+        width: page.width,
+        height: page.height,
+        isSkipped: page.isSkipped,
+        skipReason: page.skipReason,
+        ...(imageUrl ? { imageUrl, imageExpiresInSeconds: 900 } : {}),
+      };
+    }),
+  );
   return { document: view(d), pages };
 }
 
-export async function processDocument(userId: string, id: string, requestId?: string) {
+export async function processDocument(
+  userId: string,
+  id: string,
+  requestId?: string,
+  options?: { force?: boolean },
+) {
+  const force = Boolean(options?.force);
   const d = await owned(userId, id);
   if (d.errorCode === DELETING_MARKER) {
     throw new AppError(409, "DOCUMENT_DELETING", "Tài liệu đang được xóa, không thể xử lý.");
@@ -165,7 +195,9 @@ export async function processDocument(userId: string, id: string, requestId?: st
     }
   }
 
-  if (d.status !== "UPLOADED") return { document: view(d), queued: false };
+  const allowedStatuses = force ? ["UPLOADED", "READY", "FAILED_PARSING"] : ["UPLOADED", "FAILED_PARSING"];
+  if (!allowedStatuses.includes(d.status)) return { document: view(d), queued: false };
+  const previousStatus = d.status as "UPLOADED" | "READY" | "FAILED_PARSING";
 
   let head;
   try {
@@ -211,9 +243,12 @@ export async function processDocument(userId: string, id: string, requestId?: st
       if (locked.errorCode === DELETING_MARKER) {
         throw new AppError(409, "DOCUMENT_DELETING", "Tài liệu đang được xóa, không thể xử lý.");
       }
-      if (locked.status !== "UPLOADED") return { reserved: false };
+      if (!allowedStatuses.includes(locked.status)) return { reserved: false };
 
-      const changed = await tx.document.updateMany({ where: { id, userId, status: "UPLOADED" }, data: { status: "QUEUED" } });
+      const changed = await tx.document.updateMany({
+        where: { id, userId, status: locked.status },
+        data: { status: "QUEUED", errorCode: null, errorMessageSafe: null },
+      });
       if (!changed.count) return { reserved: false };
       await tx.processingJob.create({
         data: {
@@ -236,12 +271,15 @@ export async function processDocument(userId: string, id: string, requestId?: st
     return { document: view(await owned(userId, id)), queued: false };
   }
 
+  await clearLiveDocumentProgress(id);
+  const bullmqJobId = force || previousStatus !== "UPLOADED" ? processingJobId : id;
+
   let job;
   try {
     job = await documentQueue.add(
       "PROCESS_DOCUMENT",
       { documentId: id, userId, storageKey: d.storageKey, snapshotKey, expectedEtag: head.ETag, requestId },
-      { jobId: id },
+      { jobId: bullmqJobId },
     );
   } catch {
     // Only roll back DB + snapshot if Redis positively confirms the job is absent AND no concurrent recovery/worker claimed it.
@@ -249,7 +287,7 @@ export async function processDocument(userId: string, id: string, requestId?: st
     let confirmedAbsent = typeof documentQueue.getJob !== "function";
     if (typeof documentQueue.getJob === "function") {
       try {
-        confirmedAbsent = !(await documentQueue.getJob(id));
+        confirmedAbsent = !(await documentQueue.getJob(bullmqJobId));
       } catch {
         confirmedAbsent = false;
       }
@@ -263,7 +301,7 @@ export async function processDocument(userId: string, id: string, requestId?: st
           where: { id: processingJobId, bullmqJobId: null, status: "QUEUED" },
         });
         if (removed.count !== 1) return false;
-        await tx.document.updateMany({ where: { id, userId, status: "QUEUED" }, data: { status: "UPLOADED" } });
+        await tx.document.updateMany({ where: { id, userId, status: "QUEUED" }, data: { status: previousStatus } });
         return true;
       });
       if (rolledBack) {
@@ -278,7 +316,46 @@ export async function processDocument(userId: string, id: string, requestId?: st
 
 export async function getStatus(userId: string, id: string) {
   const d = await owned(userId, id);
-  return { document: view(d), progress: d.status === "READY" ? 100 : d.status === "PARSING" ? 50 : d.status === "QUEUED" ? 10 : 0 };
+  if (d.status === "READY") {
+    const totalPages = d.pageCount ?? 0;
+    return {
+      document: view(d),
+      progress: 100,
+      stage: "READY",
+      stageLabel: "Hoàn tất, sẵn sàng tạo câu hỏi bám nguồn",
+      processedPages: totalPages,
+      totalPages,
+    };
+  }
+  if (d.status === "PARSING" || d.status === "QUEUED") {
+    const live = await getLiveDocumentProgress(id);
+    if (live) {
+      return {
+        document: view(d),
+        progress: live.percent,
+        stage: live.stage,
+        stageLabel: live.stageLabel || (d.status === "PARSING" ? "Docling đang phân tích tài liệu..." : "Đang chờ worker xử lý..."),
+        processedPages: live.processedPages,
+        totalPages: live.totalPages,
+      };
+    }
+    return {
+      document: view(d),
+      progress: d.status === "PARSING" ? 8 : 3,
+      stage: d.status,
+      stageLabel: d.status === "PARSING" ? "Docling đang khởi động phân tích tài liệu..." : "Đang chờ hàng đợi xử lý nền...",
+      processedPages: 0,
+      totalPages: d.pageCount ?? 0,
+    };
+  }
+  return {
+    document: view(d),
+    progress: 0,
+    stage: d.status,
+    stageLabel: d.status === "FAILED_PARSING" ? "Xử lý gặp sự cố" : "Chưa hoàn tất tải tệp lên kho lưu trữ",
+    processedPages: 0,
+    totalPages: d.pageCount ?? 0,
+  };
 }
 
 export async function getPage(userId: string, id: string, number: number) {
@@ -353,6 +430,7 @@ export async function deleteDocument(userId: string, id: string) {
     if (result.Errors?.length) throw new AppError(503, "STORAGE_DELETE_FAILED", "Chưa xóa được toàn bộ file. Vui lòng thử lại.");
   }
   await prisma.document.deleteMany({ where: { id, userId } });
+  await clearLiveDocumentProgress(id);
 }
 
 async function deleteSingleObjectSafe(key: string): Promise<boolean> {
