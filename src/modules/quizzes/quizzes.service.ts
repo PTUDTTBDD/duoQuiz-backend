@@ -6,10 +6,96 @@ import { quizQueue } from "../../queues/queues.js";
 import { AppError } from "../../utils/errors.js";
 import { DELETING_MARKER, notDeletingFilter } from "../documents/documents.service.js";
 import { computeQuizCacheKey } from "./cache-key.js";
+import { analyzeCustomPrompt } from "./prompt-analyzer.js";
+import { resolveQuestionMediaAssetsMap } from "./question-media.js";
 import type { generateQuizSchema } from "./quizzes.schemas.js";
 
 export function getModelPolicyVersion(): string {
+  if (env.LLM_PROVIDER === "openrouter") {
+    return `openrouter:${env.OPENROUTER_QUIZ_MODEL}:${env.OPENROUTER_QUIZ_FALLBACK_MODEL}`;
+  }
   return `${env.LLM_PROVIDER}:${env.LLM_MODEL}:${env.LLM_FALLBACK_MODEL}`;
+}
+
+interface RawQuizAttemptSummary {
+  id: string;
+  mode: string;
+  score: number | null;
+  totalQuestions: number;
+  startedAt: Date;
+  completedAt: Date | null;
+}
+
+function computeScorePercent(score: number, totalQuestions: number): number {
+  if (totalQuestions <= 0) return 0;
+  return Math.round((score / totalQuestions) * 100);
+}
+
+export function computeQuizAttemptStats(attempts: RawQuizAttemptSummary[] = []) {
+  let completedCount = 0;
+  let inProgressAttemptId: string | null = null;
+  let bestScore: number | null = null;
+  let bestTotalQuestions: number | null = null;
+  let bestPercent: number | null = null;
+  let lastAttemptAt: Date | null = null;
+
+  for (const a of attempts) {
+    if (!a.completedAt) {
+      if (!inProgressAttemptId) {
+        inProgressAttemptId = a.id;
+      }
+      continue;
+    }
+    completedCount += 1;
+    if (!lastAttemptAt || a.completedAt > lastAttemptAt) {
+      lastAttemptAt = a.completedAt;
+    }
+    const score = a.score ?? 0;
+    const pct = computeScorePercent(score, a.totalQuestions);
+    if (
+      bestPercent === null ||
+      pct > bestPercent ||
+      (pct === bestPercent && (bestScore === null || score > bestScore))
+    ) {
+      bestScore = score;
+      bestTotalQuestions = a.totalQuestions;
+      bestPercent = pct;
+    }
+  }
+
+  return {
+    completedCount,
+    inProgressAttemptId,
+    bestScore,
+    bestTotalQuestions,
+    bestPercent,
+    lastAttemptAt,
+  };
+}
+
+function formatQuizAttemptsList(attempts: RawQuizAttemptSummary[] = []) {
+  const stats = computeQuizAttemptStats(attempts);
+  return attempts.slice(0, 20).map((a) => {
+    const isCompleted = Boolean(a.completedAt);
+    const score = isCompleted ? (a.score ?? 0) : a.score;
+    const percent =
+      isCompleted && score !== null ? computeScorePercent(score, a.totalQuestions) : null;
+    const isBestScore =
+      isCompleted &&
+      stats.bestPercent !== null &&
+      percent === stats.bestPercent &&
+      score === stats.bestScore;
+    return {
+      id: a.id,
+      mode: a.mode,
+      score,
+      totalQuestions: a.totalQuestions,
+      percent,
+      startedAt: a.startedAt,
+      completedAt: a.completedAt,
+      isBestScore,
+    };
+  });
 }
 
 function formatQuizSummary(q: {
@@ -17,19 +103,25 @@ function formatQuizSummary(q: {
   subjectId: string;
   title: string;
   questionCount: number;
+  difficulty?: string;
+  customPrompt?: string | null;
   status: string;
   promptVersion: string;
   createdAt: Date;
   documents?: { documentId: string }[];
+  attempts?: RawQuizAttemptSummary[];
 }) {
   return {
     id: q.id,
     subjectId: q.subjectId,
     title: q.title,
     questionCount: q.questionCount,
+    difficulty: q.difficulty ?? "mixed",
+    customPrompt: q.customPrompt ?? null,
     status: q.status,
     promptVersion: q.promptVersion,
     documentIds: q.documents ? q.documents.map((d) => d.documentId) : [],
+    attemptStats: computeQuizAttemptStats(q.attempts),
     createdAt: q.createdAt,
   };
 }
@@ -51,7 +143,7 @@ export async function generateQuiz(
   // R6: Reject documents marked DELETING so quiz generation never relies on files being removed from storage
   const docs = await prisma.document.findMany({
     where: { id: { in: uniqueDocIds }, userId, subjectId: input.subjectId, ...notDeletingFilter },
-    select: { id: true, originalFilename: true, status: true, sha256: true },
+    select: { id: true, originalFilename: true, status: true, sha256: true, pageCount: true },
   });
 
   if (docs.length !== uniqueDocIds.length) {
@@ -87,12 +179,65 @@ export async function generateQuiz(
     );
   }
 
+  // Hybrid chat prompt guardrail: analyze customPrompt deterministically before caching/enqueuing LLM
+  let effectiveQuestionCount = input.questionCount;
+  let effectiveDifficulty = input.difficulty;
+  let effectiveCustomPrompt: string | undefined;
+
+  if (input.customPrompt && input.customPrompt.trim().length > 0) {
+    const analyzableChunks = await prisma.documentChunk.findMany({
+      where: {
+        documentId: { in: uniqueDocIds },
+        document: { userId, status: "READY", ...notDeletingFilter },
+        page: { isSkipped: false },
+      },
+      select: {
+        id: true,
+        elementType: true,
+        content: true,
+        page: { select: { pageNumber: true } },
+      },
+      orderBy: [{ documentId: "asc" }, { page: { pageNumber: "asc" } }, { chunkIndex: "asc" }],
+    });
+
+    const maxAvailablePage = Math.max(
+      1,
+      ...docs.map((d) => d.pageCount ?? 0),
+      ...analyzableChunks.map((c) => c.page.pageNumber),
+    );
+
+    const analysis = analyzeCustomPrompt({
+      customPrompt: input.customPrompt,
+      requestedQuestionCount: input.questionCount,
+      requestedDifficulty: input.difficulty,
+      chunks: analyzableChunks.map((c) => ({
+        id: c.id,
+        pageNumber: c.page.pageNumber,
+        elementType: c.elementType,
+        content: c.content,
+      })),
+      maxAvailablePage,
+    });
+
+    if (!analysis.ok) {
+      throw new AppError(422, analysis.code, analysis.assistantMessage, {
+        assistantMessage: analysis.assistantMessage,
+        suggestions: analysis.suggestions,
+      });
+    }
+
+    effectiveQuestionCount = analysis.effectiveQuestionCount;
+    effectiveDifficulty = analysis.effectiveDifficulty;
+    effectiveCustomPrompt = analysis.normalizedPrompt;
+  }
+
   const { documentSetHash, cacheKey } = computeQuizCacheKey({
     documentSha256List: docs.map((d) => d.sha256!),
-    questionCount: input.questionCount,
-    difficulty: input.difficulty,
+    questionCount: effectiveQuestionCount,
+    difficulty: effectiveDifficulty,
     promptVersion: env.LLM_PROMPT_VERSION,
     modelPolicyVersion: getModelPolicyVersion(),
+    customPrompt: effectiveCustomPrompt,
   });
 
   const lockKey = `quiz-gen:${userId}:${input.subjectId}:${cacheKey}`;
@@ -122,7 +267,7 @@ export async function generateQuiz(
     const cached = candidates.find(
       (c) =>
         c.status === "READY" &&
-        c.questions.length === input.questionCount &&
+        c.questions.length === effectiveQuestionCount &&
         c.questions.every((q) => q.status === "ACTIVE") &&
         isValidDocSet(c),
     );
@@ -142,7 +287,7 @@ export async function generateQuiz(
 
     // M3: Coalesce concurrent cache misses into the existing GENERATING quiz
     const inFlight = candidates.find(
-      (c) => c.status === "GENERATING" && c.questionCount === input.questionCount && isValidDocSet(c),
+      (c) => c.status === "GENERATING" && c.questionCount === effectiveQuestionCount && isValidDocSet(c),
     );
 
     if (inFlight) {
@@ -156,8 +301,9 @@ export async function generateQuiz(
         userId,
         subjectId: input.subjectId,
         title: defaultTitle.slice(0, 160),
-        questionCount: input.questionCount,
-        difficulty: input.difficulty,
+        questionCount: effectiveQuestionCount,
+        difficulty: effectiveDifficulty,
+        customPrompt: effectiveCustomPrompt ?? null,
         documentSetHash,
         cacheKey,
         status: "GENERATING",
@@ -202,6 +348,7 @@ export async function generateQuiz(
             documentIds: uniqueDocIds,
             questionCount: decision.quiz.questionCount,
             difficulty: decision.quiz.difficulty,
+            ...(decision.quiz.customPrompt ? { customPrompt: decision.quiz.customPrompt } : {}),
             requestId,
           },
           { jobId: decision.quiz.id },
@@ -232,8 +379,9 @@ export async function generateQuiz(
         quizSetId,
         userId,
         documentIds: uniqueDocIds,
-        questionCount: input.questionCount,
-        difficulty: input.difficulty,
+        questionCount: effectiveQuestionCount,
+        difficulty: effectiveDifficulty,
+        ...(effectiveCustomPrompt ? { customPrompt: effectiveCustomPrompt } : {}),
         requestId,
       },
       { jobId: quizSetId },
@@ -270,7 +418,19 @@ export async function getQuiz(userId: string, quizId: string) {
   const quiz = await prisma.quizSet.findFirst({
     where: { id: quizId, userId },
     include: {
-      documents: { select: { documentId: true } },
+      documents: {
+        select: {
+          documentId: true,
+          document: {
+            select: {
+              id: true,
+              originalFilename: true,
+              pageCount: true,
+              skippedPages: true,
+            },
+          },
+        },
+      },
       questions: {
         where: { status: "ACTIVE" },
         orderBy: { createdAt: "asc" },
@@ -280,7 +440,31 @@ export async function getQuiz(userId: string, quizId: string) {
           options: true,
           difficulty: true,
           status: true,
-          _count: { select: { sources: true } },
+          sources: {
+            select: {
+              documentId: true,
+              pageNumber: true,
+              chunk: {
+                select: {
+                  imageStorageKey: true,
+                  elementType: true,
+                  metadata: true,
+                },
+              },
+            },
+          },
+        },
+      },
+      attempts: {
+        where: { userId },
+        orderBy: { startedAt: "desc" },
+        select: {
+          id: true,
+          mode: true,
+          score: true,
+          totalQuestions: true,
+          startedAt: true,
+          completedAt: true,
         },
       },
     },
@@ -290,6 +474,17 @@ export async function getQuiz(userId: string, quizId: string) {
     throw new AppError(404, "QUIZ_NOT_FOUND", "Không tìm thấy bộ câu hỏi.");
   }
 
+  const mediaMap =
+    quiz.status === "READY"
+      ? await resolveQuestionMediaAssetsMap(
+          quiz.questions.map((q) => ({
+            id: q.id,
+            questionText: q.questionText,
+            sources: q.sources,
+          })),
+        )
+      : new Map();
+
   const questions =
     quiz.status === "READY"
       ? quiz.questions.map((q) => ({
@@ -298,19 +493,33 @@ export async function getQuiz(userId: string, quizId: string) {
           options: q.options as string[],
           difficulty: q.difficulty,
           status: q.status,
-          hasSource: q._count.sources > 0,
+          hasSource: q.sources.length > 0,
+          mediaAssets: mediaMap.get(q.id) ?? [],
         }))
       : [];
+
+  const skippedPagesSummary = quiz.documents
+    .map((d) => ({
+      documentId: d.document.id,
+      documentName: d.document.originalFilename,
+      pageCount: d.document.pageCount ?? 0,
+      skippedPages: Array.isArray(d.document.skippedPages)
+        ? (d.document.skippedPages as Array<{ page_number: number; reason: string }>)
+        : [],
+    }))
+    .filter((item) => item.skippedPages.length > 0);
 
   return {
     quiz: {
       ...formatQuizSummary(quiz),
+      skippedPagesSummary,
       error:
         quiz.status === "FAILED_LLM"
           ? { code: "QUIZ_GENERATION_FAILED", message: "Không thể tạo bộ câu hỏi từ tài liệu. Vui lòng thử lại." }
           : null,
     },
     questions,
+    attempts: formatQuizAttemptsList(quiz.attempts),
   };
 }
 
@@ -323,7 +532,21 @@ export async function listQuizzes(userId: string, subjectId?: string) {
   const quizzes = await prisma.quizSet.findMany({
     where: { userId, ...(subjectId ? { subjectId } : {}) },
     orderBy: { createdAt: "desc" },
-    include: { documents: { select: { documentId: true } } },
+    include: {
+      documents: { select: { documentId: true } },
+      attempts: {
+        where: { userId },
+        orderBy: { startedAt: "desc" },
+        select: {
+          id: true,
+          mode: true,
+          score: true,
+          totalQuestions: true,
+          startedAt: true,
+          completedAt: true,
+        },
+      },
+    },
   });
 
   return { quizzes: quizzes.map(formatQuizSummary) };

@@ -315,14 +315,55 @@ export function buildOpenApiDocument() {
     pageNumber: z.number().int().positive(),
     bbox: bboxSchema,
   }).openapi("QuestionSource");
+  const questionMediaAssetSchema = z.object({
+    imageUrl: z.string(),
+    kind: z.enum(["figure", "table", "formula"]),
+    caption: z.string().nullable(),
+    pageNumber: z.number().int().positive(),
+  }).openapi("QuestionMediaAsset");
+  const quizSkippedDocSchema = z.object({
+    documentId: z.string().uuid(),
+    documentName: z.string(),
+    pageCount: z.number().int().nonnegative(),
+    skippedPages: z.array(z.object({ page_number: z.number(), reason: z.string() })),
+  });
+  const quizAttemptStatsSchema = z.object({
+    completedCount: z.number().int().nonnegative(),
+    inProgressAttemptId: z.string().uuid().nullable(),
+    bestScore: z.number().int().nullable(),
+    bestTotalQuestions: z.number().int().nullable(),
+    bestPercent: z.number().int().nullable(),
+    lastAttemptAt: z.string().nullable(),
+  }).openapi("QuizAttemptStats");
+  const quizAttemptHistoryItemSchema = z.object({
+    id: z.string().uuid(),
+    mode: z.enum(["IMMEDIATE", "REVIEW_AFTER_SUBMIT"]),
+    score: z.number().int().nullable(),
+    totalQuestions: z.number().int(),
+    percent: z.number().int().nullable(),
+    startedAt: z.string(),
+    completedAt: z.string().nullable(),
+    isBestScore: z.boolean(),
+  }).openapi("QuizAttemptHistoryItem");
+  const attemptResultStatsSchema = z.object({
+    bestScore: z.number().int(),
+    bestTotalQuestions: z.number().int(),
+    bestPercent: z.number().int(),
+    previousBestScore: z.number().int().nullable(),
+    completedAttemptCount: z.number().int().nonnegative(),
+    isNewBestScore: z.boolean(),
+  }).openapi("AttemptResultStats");
   const quizSummarySchema = z.object({
     id: z.string().uuid(),
     subjectId: z.string().uuid(),
     title: z.string(),
     questionCount: z.number().int(),
+    difficulty: z.string().optional(),
+    customPrompt: z.string().nullable().optional(),
     status: z.enum(["GENERATING", "READY", "FAILED_LLM"]),
     promptVersion: z.string(),
     documentIds: z.array(z.string().uuid()),
+    attemptStats: quizAttemptStatsSchema.optional(),
     createdAt: z.string(),
   }).openapi("QuizSummary");
   const quizQuestionPublicSchema = z.object({
@@ -332,6 +373,7 @@ export function buildOpenApiDocument() {
     difficulty: z.string(),
     status: z.string().optional(),
     hasSource: z.boolean().optional(),
+    mediaAssets: z.array(questionMediaAssetSchema).optional(),
   }).openapi("QuizQuestionPublic");
   const attemptSummarySchema = z.object({
     id: z.string().uuid(),
@@ -353,6 +395,7 @@ export function buildOpenApiDocument() {
     explanation: z.string(),
     sources: z.array(questionSourceSchema),
     sourceUnavailableReason: z.string().nullable(),
+    mediaAssets: z.array(questionMediaAssetSchema).optional(),
   }).openapi("AttemptReviewItem");
 
   const exampleQuiz = {
@@ -389,8 +432,8 @@ export function buildOpenApiDocument() {
 
   registry.registerPath({
     method: "post", path: "/api/v1/quizzes/generate", tags: ["Quizzes"],
-    summary: "Generate a quiz from READY documents (or reuse valid user cache)",
-    description: "Trả 200 nếu cache hit; trả 202 (GENERATING) nếu cache miss và đẩy job vào BullMQ để FE poll GET /quizzes/{quizId}.",
+    summary: "Generate a quiz from READY documents with optional natural-language chat prompt (or reuse valid user cache)",
+    description: "Trả 200 nếu cache hit; trả 202 (GENERATING) nếu cache miss và đẩy job vào BullMQ; trả 422 kèm assistantMessage & suggestions nếu customPrompt vi phạm ràng buộc hoặc không khớp nội dung PDF.",
     security: [{ BearerAuth: [] }],
     request: {
       body: requestBody(generateQuizSchema, {
@@ -398,12 +441,13 @@ export function buildOpenApiDocument() {
         documentIds: [documentExample.id],
         questionCount: 10,
         difficulty: "mixed",
+        customPrompt: "Tập trung khái niệm trọng tâm trang 1-20, nhiều câu tình huống",
       }),
     },
     responses: {
       200: jsonResponse(z.object({ quiz: quizSummarySchema, cacheHit: z.boolean() }), "Reused cached READY quiz", { quiz: exampleQuiz, cacheHit: true }),
       202: jsonResponse(z.object({ quiz: quizSummarySchema, cacheHit: z.boolean() }), "Quiz generation enqueued", { quiz: { ...exampleQuiz, status: "GENERATING" }, cacheHit: false }),
-      400: errorResponse, 401: errorResponse, 404: errorResponse, 503: errorResponse,
+      400: errorResponse, 401: errorResponse, 404: errorResponse, 422: errorResponse, 503: errorResponse,
     },
   });
 
@@ -420,17 +464,21 @@ export function buildOpenApiDocument() {
 
   registry.registerPath({
     method: "get", path: "/api/v1/quizzes/{quizId}", tags: ["Quizzes"],
-    summary: "Get quiz status, metadata and active questions (without answers)",
+    summary: "Get quiz status, metadata, attempt history and active questions (without answers)",
     security: [{ BearerAuth: [] }],
     request: { params: quizIdParamsSchema },
     responses: {
       200: jsonResponse(
         z.object({
-          quiz: quizSummarySchema.extend({ error: z.object({ code: z.string(), message: z.string() }).nullable() }),
+          quiz: quizSummarySchema.extend({
+            skippedPagesSummary: z.array(quizSkippedDocSchema).optional(),
+            error: z.object({ code: z.string(), message: z.string() }).nullable(),
+          }),
           questions: z.array(quizQuestionPublicSchema),
+          attempts: z.array(quizAttemptHistoryItemSchema).optional(),
         }),
         "Quiz details",
-        { quiz: { ...exampleQuiz, error: null }, questions: [exampleQuestionPublic] },
+        { quiz: { ...exampleQuiz, skippedPagesSummary: [], error: null }, questions: [exampleQuestionPublic], attempts: [] },
       ),
       400: errorResponse, 401: errorResponse, 404: errorResponse,
     },
@@ -449,6 +497,34 @@ export function buildOpenApiDocument() {
           attempt: { id: exampleAttemptId, quizSetId: exampleQuiz.id, mode: "IMMEDIATE", totalQuestions: 10, score: null, startedAt: "2026-11-23T00:05:00.000Z", completedAt: null },
           questions: [{ id: exampleQuestionId, questionText: exampleQuestionPublic.questionText, options: exampleQuestionPublic.options, difficulty: "medium" }],
         },
+      ),
+      400: errorResponse, 401: errorResponse, 404: errorResponse,
+    },
+  });
+
+  registry.registerPath({
+    method: "get", path: "/api/v1/attempts/{attemptId}", tags: ["Attempts"],
+    summary: "Get an owned attempt state (in-progress without answer leaks, or completed with full review)",
+    security: [{ BearerAuth: [] }],
+    request: { params: attemptIdParamsSchema },
+    responses: {
+      200: jsonResponse(
+        z.object({
+          attempt: attemptSummarySchema,
+          attemptStats: attemptResultStatsSchema.nullable().optional(),
+          questions: z.array(quizQuestionPublicSchema),
+          answers: z.array(z.object({
+            questionId: z.string().uuid(),
+            selectedIndex: z.number().int(),
+            isCorrect: z.boolean().optional(),
+            correctIndex: z.number().int().optional(),
+            explanation: z.string().optional(),
+            sources: z.array(questionSourceSchema).optional(),
+            sourceUnavailableReason: z.string().nullable().optional(),
+          })),
+          review: z.array(reviewItemSchema).nullable(),
+        }),
+        "Attempt state or completed review",
       ),
       400: errorResponse, 401: errorResponse, 404: errorResponse,
     },
@@ -500,7 +576,11 @@ export function buildOpenApiDocument() {
     request: { params: attemptIdParamsSchema },
     responses: {
       200: jsonResponse(
-        z.object({ attempt: attemptSummarySchema, review: z.array(reviewItemSchema) }),
+        z.object({
+          attempt: attemptSummarySchema,
+          attemptStats: attemptResultStatsSchema.optional(),
+          review: z.array(reviewItemSchema),
+        }),
         "Attempt completed with full review",
         {
           attempt: { id: exampleAttemptId, quizSetId: exampleQuiz.id, mode: "REVIEW_AFTER_SUBMIT", totalQuestions: 10, score: 8, startedAt: "2026-11-23T00:05:00.000Z", completedAt: "2026-11-23T00:12:00.000Z" },

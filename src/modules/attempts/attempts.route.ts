@@ -2,11 +2,26 @@ import { Router } from "express";
 import { authMiddleware } from "../../middlewares/auth.middleware.js";
 import { validateBody } from "../../middlewares/validate.middleware.js";
 import { asyncHandler } from "../../utils/async-handler.js";
-import { attemptIdParamsSchema, submitAnswerSchema } from "./attempts.schemas.js";
-import { completeAttempt, submitAnswer } from "./attempts.service.js";
+import {
+  attemptIdParamsSchema,
+  submitAnswerSchema,
+} from "./attempts.schemas.js";
+import {
+  completeAttempt,
+  getAttempt,
+  submitAnswer,
+} from "./attempts.service.js";
 
 export const attemptsRouter = Router();
 attemptsRouter.use(authMiddleware);
+
+attemptsRouter.get(
+  "/:attemptId",
+  asyncHandler(async (req, res) => {
+    const { attemptId } = attemptIdParamsSchema.parse(req.params);
+    res.json(await getAttempt(req.userId!, attemptId));
+  }),
+);
 
 attemptsRouter.post(
   "/:attemptId/answers",
