@@ -194,14 +194,22 @@ describe.skipIf(!run)("M3 Quizzes, Attempts (2 modes), Grounding, Flags & Teleme
       expect(ansReview0.body.explanation).toBeUndefined();
       expect(ansReview0.body.sources).toBeUndefined();
 
-      // Duplicate answer returns alreadyAnswered: true without changing selection
-      const dupAns = await request(app)
+      // In REVIEW_AFTER_SUBMIT mode, changing selection before complete updates the answer cleanly
+      const updatedAns = await request(app)
         .post(`/api/v1/attempts/${reviewAttemptId}/answers`)
         .set(authA)
         .send({ questionId: q0Id, selectedIndex: dbQ0.correctIndex });
-      expect(dupAns.status).toBe(200);
-      expect(dupAns.body.alreadyAnswered).toBe(true);
-      expect(dupAns.body.selectedIndex).toBe(wrongIdx0);
+      expect(updatedAns.status).toBe(200);
+      expect(updatedAns.body.alreadyAnswered).toBe(true);
+      expect(updatedAns.body.selectedIndex).toBe(dbQ0.correctIndex);
+
+      // Change back to wrongIdx0 so subsequent assertions verify Leitner Box 1 creation
+      const revertedAns = await request(app)
+        .post(`/api/v1/attempts/${reviewAttemptId}/answers`)
+        .set(authA)
+        .send({ questionId: q0Id, selectedIndex: wrongIdx0 });
+      expect(revertedAns.status).toBe(200);
+      expect(revertedAns.body.selectedIndex).toBe(wrongIdx0);
 
       await request(app)
         .post(`/api/v1/attempts/${reviewAttemptId}/answers`)
