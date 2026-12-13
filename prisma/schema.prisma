@@ -206,6 +206,7 @@ model QuizSet {
   title           String
   questionCount         Int           @default(10) @map("question_count")
   difficulty            String        @default("mixed")
+  customPrompt          String?       @map("custom_prompt")
   coalescedRequestCount Int           @default(0) @map("coalesced_request_count")
   documentSetHash       String        @map("document_set_hash") @db.VarChar(64)
   cacheKey        String        @map("cache_key") @db.VarChar(64)
