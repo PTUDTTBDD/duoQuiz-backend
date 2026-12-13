@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { doclingResponseSchema } from "../../src/modules/documents/documents.worker.schemas.js";
+import { buildDoclingResponseSchema, doclingResponseSchema, MAX_PDF_PAGES } from "../../src/modules/documents/documents.worker.schemas.js";
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -83,6 +83,41 @@ describe("doclingResponseSchema Markdown & multimodal assets", () => {
     expect(parsed.pages[0].chunks).toHaveLength(4);
     expect(parsed.pages[0].chunks[1].image_storage_key).toContain("/assets/p0001_table01.webp");
     expect(parsed.skipped_pages[0].reason).toBe("TABLE_OF_CONTENTS");
+  });
+
+  it("accepts up to configured MAX_PDF_PAGES and rejects MAX_PDF_PAGES + 1, including dynamic custom limits", () => {
+    expect(MAX_PDF_PAGES).toBeGreaterThanOrEqual(1);
+    const docId = "11111111-2222-4333-8444-555555555555";
+    const prefix = `users/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/documents/${docId}/pages/run-limit`;
+
+    const buildPayload = (count: number) => ({
+      document_id: docId,
+      page_count: count,
+      skipped_pages: [],
+      pages: Array.from({ length: count }, (_, idx) => ({
+        page_number: idx + 1,
+        width: 1440,
+        height: 1080,
+        image_storage_key: `${prefix}/page-${String(idx + 1).padStart(4, "0")}.webp`,
+        text_char_count: 100,
+        is_skipped: false,
+        skip_reason: null,
+        chunks: [],
+      })),
+    });
+
+    const okDefault = doclingResponseSchema.parse(buildPayload(MAX_PDF_PAGES));
+    expect(okDefault.page_count).toBe(MAX_PDF_PAGES);
+    expect(() => doclingResponseSchema.parse(buildPayload(MAX_PDF_PAGES + 1))).toThrow();
+
+    // Custom dynamic limit (e.g. MAX_PDF_PAGES=320 or 80 in .env)
+    const schema320 = buildDoclingResponseSchema(320);
+    expect(schema320.parse(buildPayload(320)).page_count).toBe(320);
+    expect(() => schema320.parse(buildPayload(321))).toThrow();
+
+    const schema80 = buildDoclingResponseSchema(80);
+    expect(schema80.parse(buildPayload(80)).page_count).toBe(80);
+    expect(() => schema80.parse(buildPayload(81))).toThrow();
   });
 });
 

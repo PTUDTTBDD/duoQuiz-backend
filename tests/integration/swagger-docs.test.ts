@@ -35,6 +35,8 @@ describe("Swagger and OpenAPI documentation", () => {
     ).toMatchObject({ name: "Cơ sở dữ liệu", color: "#4F46E5" });
     expect(response.body.paths["/api/v1/users/me"].get.security).toEqual([{ BearerAuth: [] }]);
     expect(response.body.paths["/api/v1/subjects"].get.security).toEqual([{ BearerAuth: [] }]);
+    expect(response.body.paths["/api/v1/documents/limits"].get.security).toEqual([{ BearerAuth: [] }]);
+    expect(response.body.components.schemas.DocumentLimits).toBeDefined();
     expect(response.body.paths["/api/v1/quizzes/generate"].post.security).toEqual([{ BearerAuth: [] }]);
     expect(response.body.paths["/api/v1/attempts/{attemptId}/answers"].post.security).toEqual([{ BearerAuth: [] }]);
     expect(response.body.paths["/api/v1/questions/{questionId}/flags"].post.security).toEqual([{ BearerAuth: [] }]);

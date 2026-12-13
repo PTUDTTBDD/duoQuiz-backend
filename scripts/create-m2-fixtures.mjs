@@ -36,7 +36,7 @@ function pdf(pageCount, withText = false) {
 }
 
 writeFileSync(resolve(directory, "valid-two-pages.pdf"), pdf(2, true));
-writeFileSync(resolve(directory, "too-many-pages.pdf"), pdf(151));
+writeFileSync(resolve(directory, "too-many-pages.pdf"), pdf(251));
 writeFileSync(resolve(directory, "not-a-pdf.bin"), Buffer.from("not a PDF"));
 writeFileSync(resolve(directory, "broken.pdf"), Buffer.from("%PDF-1.4\nbroken"));
 console.log("Created M2 PDF fixtures");
