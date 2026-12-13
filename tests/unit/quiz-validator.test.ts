@@ -40,6 +40,70 @@ describe("quiz.validator", () => {
     expect(result.questions[1].sourceChunkIds).toEqual([]);
     expect(result.droppedInvalidSourceRefs).toBe(2);
     expect(result.unverifiedSourceCount).toBe(1);
+    expect(result.questions[0].options[result.questions[0].correctIndex]).toBe("Định danh duy nhất");
+    expect(result.questions[1].options[result.questions[1].correctIndex]).toBe("Tăng tốc truy vấn");
+  });
+
+  it("supports compact JSON keys (q/o/a/e/d/s), resolves C1 aliases, trims 1-2 extra questions and tracks lengthBiasCount", () => {
+    const aliasToChunkId = new Map([
+      ["C1", "chunk-1"],
+      ["C2", "chunk-2"],
+    ]);
+
+    const result = validateGeneratedQuiz({
+      expectedCount: 2,
+      allowedChunkIds,
+      aliasToChunkId,
+      rawPayload: {
+        questions: [
+          {
+            q: "TCP fast retransmit được kích hoạt khi nào?",
+            o: [
+              "Gửi lại đoạn mất ngay khi nhận 3 ACK trùng lặp",
+              "Gửi lại toàn bộ cửa sổ khi nhận 3 ACK trùng lặp",
+              "Gửi lại đoạn mất ngay khi nhận 2 ACK trùng lặp",
+              "Giảm cửa sổ tắc nghẽn khi nhận 1 ACK trùng lặp",
+            ],
+            a: 0,
+            e: "Nhận 3 duplicate ACK kích hoạt gửi lại nhanh.",
+            d: "hard",
+            s: ["C1", "[c2]", "C99"],
+          },
+          {
+            q: "UDP cung cấp dịch vụ gì?",
+            o: [
+              "Truyền gói tin không kết nối, không đảm bảo thứ tự và không có kiểm soát tắc nghẽn phức tạp như TCP",
+              "Có kết nối",
+              "Đảm bảo thứ tự",
+              "Chống tắc nghẽn",
+            ],
+            a: 0,
+            e: "UDP là giao thức không kết nối.",
+            d: "easy",
+            s: ["C2"],
+          },
+          {
+            q: "Câu hỏi dư thứ 3 sẽ được cắt gọn?",
+            o: ["Phương án 1", "Phương án 2", "Phương án 3", "Phương án 4"],
+            a: 2,
+            e: "Giải thích câu 3.",
+            d: "medium",
+            s: ["C1"],
+          },
+        ],
+      },
+    });
+
+    expect(result.questions).toHaveLength(2);
+    expect(result.questions[0].sourceChunkIds).toEqual(["chunk-1", "chunk-2"]);
+    expect(result.questions[0].options[result.questions[0].correctIndex]).toBe(
+      "Gửi lại đoạn mất ngay khi nhận 3 ACK trùng lặp",
+    );
+    expect(result.questions[1].options[result.questions[1].correctIndex]).toContain(
+      "Truyền gói tin không kết nối",
+    );
+    expect(result.droppedInvalidSourceRefs).toBe(1);
+    expect(result.lengthBiasCount).toBe(1);
   });
 
   it("rejects mismatched question count", () => {

@@ -6,6 +6,7 @@ export interface QuizCacheKeyParams {
   difficulty: string;
   promptVersion: string;
   modelPolicyVersion: string;
+  customPrompt?: string;
 }
 
 export function computeDocumentSetHash(documentSha256List: string[]): string {
@@ -18,13 +19,18 @@ export function computeQuizCacheKey(params: QuizCacheKeyParams): {
   cacheKey: string;
 } {
   const documentSetHash = computeDocumentSetHash(params.documentSha256List);
-  const rawKey = [
+  const parts = [
     documentSetHash,
     String(params.questionCount),
     params.difficulty.trim().toLowerCase(),
     params.promptVersion.trim(),
     params.modelPolicyVersion.trim(),
-  ].join("|");
+  ];
+  const normalizedPrompt = params.customPrompt?.trim().replace(/\s+/g, " ").toLowerCase();
+  if (normalizedPrompt) {
+    parts.push(`prompt:${normalizedPrompt}`);
+  }
+  const rawKey = parts.join("|");
 
   return {
     documentSetHash,

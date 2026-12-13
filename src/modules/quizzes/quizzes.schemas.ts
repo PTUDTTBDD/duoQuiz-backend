@@ -7,6 +7,7 @@ export const generateQuizSchema = z
     questionCount: z.number().int().min(1).max(25).default(10),
     difficulty: z.enum(["easy", "medium", "hard", "mixed"]).default("mixed"),
     title: z.string().trim().min(1).max(160).optional(),
+    customPrompt: z.string().trim().max(500).optional(),
   })
   .strict();
 

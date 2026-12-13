@@ -5,6 +5,7 @@ export interface ModelPricing {
 }
 
 const PRICING_TABLE: Record<string, ModelPricing> = {
+  "gemini-3.6-flash": { inputPer1M: 0.3, outputPer1M: 2.5, cachedInputPer1M: 0.075 },
   "gemini-3.5-flash-lite": { inputPer1M: 0.1, outputPer1M: 0.4, cachedInputPer1M: 0.025 },
   "gemini-3.5-flash": { inputPer1M: 0.3, outputPer1M: 2.5, cachedInputPer1M: 0.075 },
   "gemini-2.5-flash-lite": { inputPer1M: 0.1, outputPer1M: 0.4, cachedInputPer1M: 0.025 },
@@ -23,6 +24,9 @@ export function estimateLlmCostUsd(params: {
   outputTokens: number;
   cachedTokens?: number;
 }): number {
+  if (params.model.endsWith(":free") || params.model === "openrouter/free") {
+    return 0;
+  }
   const pricing = PRICING_TABLE[params.model] ?? DEFAULT_PRICING;
   const cached = Math.max(0, params.cachedTokens ?? 0);
   const uncachedInput = Math.max(0, params.inputTokens - cached);

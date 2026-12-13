@@ -3,6 +3,7 @@ import type { z } from "zod";
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../utils/errors.js";
 import { recordWrongAnswerToLeitner } from "../reviews/review-cards.service.js";
+import { resolveQuestionMediaAssetsMap } from "../quizzes/question-media.js";
 import type { createAttemptSchema, submitAnswerSchema } from "./attempts.schemas.js";
 
 export interface FormattedSource {
@@ -37,6 +38,77 @@ function shuffleIds(ids: string[]): string[] {
   return copy;
 }
 
+function calcPercent(score: number, totalQuestions: number): number {
+  if (totalQuestions <= 0) return 0;
+  return Math.round((score / totalQuestions) * 100);
+}
+
+async function computeAttemptResultStats(
+  userId: string,
+  quizSetId: string,
+  currentAttemptId: string,
+  currentScore: number,
+  currentTotalQuestions: number,
+) {
+  const completedAttempts = await prisma.quizAttempt.findMany({
+    where: { userId, quizSetId, completedAt: { not: null } },
+    select: { id: true, score: true, totalQuestions: true, completedAt: true },
+    orderBy: { completedAt: "asc" },
+  });
+
+  let bestScore = currentScore;
+  let bestTotalQuestions = currentTotalQuestions;
+  let bestPercent = calcPercent(currentScore, currentTotalQuestions);
+  let previousBestScore: number | null = null;
+  let previousBestPercent: number | null = null;
+
+  const currentAttempt = completedAttempts.find((a) => a.id === currentAttemptId);
+  const currentCompletedAt = currentAttempt?.completedAt ?? null;
+
+  for (const a of completedAttempts) {
+    const score = a.score ?? 0;
+    const pct = calcPercent(score, a.totalQuestions);
+    if (pct > bestPercent || (pct === bestPercent && score > bestScore)) {
+      bestScore = score;
+      bestTotalQuestions = a.totalQuestions;
+      bestPercent = pct;
+    }
+
+    const isPrior =
+      a.id !== currentAttemptId &&
+      (currentCompletedAt === null ||
+        (a.completedAt !== null && a.completedAt <= currentCompletedAt));
+    if (isPrior) {
+      if (
+        previousBestPercent === null ||
+        pct > previousBestPercent ||
+        (pct === previousBestPercent && (previousBestScore === null || score > previousBestScore))
+      ) {
+        previousBestScore = score;
+        previousBestPercent = pct;
+      }
+    }
+  }
+
+  const currentPercent = calcPercent(currentScore, currentTotalQuestions);
+  const isNewBestScore =
+    previousBestPercent === null
+      ? currentScore > 0
+      : currentPercent === bestPercent &&
+        currentScore === bestScore &&
+        (currentPercent > previousBestPercent ||
+          (currentPercent === previousBestPercent && currentScore > (previousBestScore ?? -1)));
+
+  return {
+    bestScore,
+    bestTotalQuestions,
+    bestPercent,
+    previousBestScore,
+    completedAttemptCount: completedAttempts.length,
+    isNewBestScore,
+  };
+}
+
 export async function createAttempt(
   userId: string,
   quizId: string,
@@ -48,7 +120,25 @@ export async function createAttempt(
       questions: {
         where: { status: "ACTIVE" },
         orderBy: { createdAt: "asc" },
-        select: { id: true, questionText: true, options: true, difficulty: true },
+        select: {
+          id: true,
+          questionText: true,
+          options: true,
+          difficulty: true,
+          sources: {
+            select: {
+              documentId: true,
+              pageNumber: true,
+              chunk: {
+                select: {
+                  imageStorageKey: true,
+                  elementType: true,
+                  metadata: true,
+                },
+              },
+            },
+          },
+        },
       },
     },
   });
@@ -76,6 +166,14 @@ export async function createAttempt(
     },
   });
 
+  const mediaMap = await resolveQuestionMediaAssetsMap(
+    quiz.questions.map((q) => ({
+      id: q.id,
+      questionText: q.questionText,
+      sources: q.sources,
+    })),
+  );
+
   return {
     attempt: {
       id: attempt.id,
@@ -93,6 +191,7 @@ export async function createAttempt(
         questionText: q.questionText,
         options: q.options as string[],
         difficulty: q.difficulty,
+        mediaAssets: mediaMap.get(q.id) ?? [],
       };
     }),
   };
@@ -141,9 +240,9 @@ export async function submitAnswer(
       where: { attemptId_questionId: { attemptId, questionId: input.questionId } },
     });
 
+    const isCorrect = input.selectedIndex === question.correctIndex;
     let alreadyAnswered = Boolean(existing);
     if (!existing) {
-      const isCorrect = input.selectedIndex === question.correctIndex;
       try {
         existing = await tx.attemptAnswer.create({
           data: {
@@ -163,6 +262,22 @@ export async function submitAnswer(
           throw error;
         }
       }
+    }
+
+    // In REVIEW_AFTER_SUBMIT (exam) mode, users haven't seen the answer yet so they may change their selection before completing
+    if (
+      existing &&
+      alreadyAnswered &&
+      attempt.mode === "REVIEW_AFTER_SUBMIT" &&
+      existing.selectedIndex !== input.selectedIndex
+    ) {
+      existing = await tx.attemptAnswer.update({
+        where: { id: existing.id },
+        data: {
+          selectedIndex: input.selectedIndex,
+          isCorrect,
+        },
+      });
     }
 
     return { attempt, question, existing, alreadyAnswered };
@@ -236,11 +351,22 @@ export async function completeAttempt(userId: string, attemptId: string) {
     where: { id: { in: order } },
     include: {
       sources: {
-        include: { document: { select: { originalFilename: true } } },
+        include: {
+          document: { select: { originalFilename: true } },
+          chunk: { select: { imageStorageKey: true, elementType: true, metadata: true } },
+        },
         orderBy: { pageNumber: "asc" },
       },
     },
   });
+
+  const mediaMap = await resolveQuestionMediaAssetsMap(
+    questions.map((q) => ({
+      id: q.id,
+      questionText: q.questionText,
+      sources: q.sources,
+    })),
+  );
 
   const questionMap = new Map(questions.map((q) => [q.id, q]));
   const answerMap = new Map(finalized.answers.map((a) => [a.questionId, a]));
@@ -262,9 +388,18 @@ export async function completeAttempt(userId: string, attemptId: string) {
         explanation: q.explanation,
         sources,
         sourceUnavailableReason: sources.length === 0 ? "NO_GROUNDED_SOURCE" : null,
+        mediaAssets: mediaMap.get(q.id) ?? [],
       };
     })
     .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  const attemptStats = await computeAttemptResultStats(
+    userId,
+    finalized.quizSetId,
+    finalized.id,
+    finalized.score ?? 0,
+    finalized.totalQuestions,
+  );
 
   return {
     attempt: {
@@ -276,6 +411,135 @@ export async function completeAttempt(userId: string, attemptId: string) {
       startedAt: finalized.startedAt,
       completedAt: finalized.completedAt,
     },
+    attemptStats,
     review,
+  };
+}
+
+export async function getAttempt(userId: string, attemptId: string) {
+  const attempt = await prisma.quizAttempt.findFirst({
+    where: { id: attemptId, userId },
+    include: { answers: true },
+  });
+  if (!attempt) {
+    throw new AppError(404, "ATTEMPT_NOT_FOUND", "Không tìm thấy lượt làm bài.");
+  }
+
+  const order = attempt.questionOrder as string[];
+  const questions = await prisma.quizQuestion.findMany({
+    where: { id: { in: order } },
+    include: {
+      sources: {
+        include: {
+          document: { select: { originalFilename: true } },
+          chunk: { select: { imageStorageKey: true, elementType: true, metadata: true } },
+        },
+        orderBy: { pageNumber: "asc" },
+      },
+    },
+  });
+
+  const mediaMap = await resolveQuestionMediaAssetsMap(
+    questions.map((q) => ({
+      id: q.id,
+      questionText: q.questionText,
+      sources: q.sources,
+    })),
+  );
+
+  const questionMap = new Map(questions.map((q) => [q.id, q]));
+  const answerMap = new Map(attempt.answers.map((a) => [a.questionId, a]));
+
+  const summary = {
+    id: attempt.id,
+    quizSetId: attempt.quizSetId,
+    mode: attempt.mode,
+    score: attempt.score,
+    totalQuestions: attempt.totalQuestions,
+    startedAt: attempt.startedAt,
+    completedAt: attempt.completedAt,
+  };
+
+  if (attempt.completedAt) {
+    const review = order
+      .map((qId) => {
+        const q = questionMap.get(qId);
+        if (!q) return null;
+        const ans = answerMap.get(qId);
+        const sources = formatSources(q.sources);
+        return {
+          questionId: q.id,
+          questionText: q.questionText,
+          options: q.options as string[],
+          difficulty: q.difficulty,
+          selectedIndex: ans ? ans.selectedIndex : null,
+          correctIndex: q.correctIndex,
+          isCorrect: ans ? ans.isCorrect : false,
+          explanation: q.explanation,
+          sources,
+          sourceUnavailableReason: sources.length === 0 ? "NO_GROUNDED_SOURCE" : null,
+          mediaAssets: mediaMap.get(q.id) ?? [],
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+
+    const attemptStats = await computeAttemptResultStats(
+      userId,
+      attempt.quizSetId,
+      attempt.id,
+      attempt.score ?? 0,
+      attempt.totalQuestions,
+    );
+
+    return {
+      attempt: { ...summary, score: attempt.score ?? 0 },
+      attemptStats,
+      questions: [],
+      answers: [],
+      review,
+    };
+  }
+
+  // In-progress attempt: NEVER leak correctIndex/explanation for unanswered questions or REVIEW_AFTER_SUBMIT mode
+  const publicQuestions = order
+    .map((qId) => {
+      const q = questionMap.get(qId);
+      if (!q) return null;
+      return {
+        id: q.id,
+        questionText: q.questionText,
+        options: q.options as string[],
+        difficulty: q.difficulty,
+        mediaAssets: mediaMap.get(q.id) ?? [],
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  const recordedAnswers = attempt.answers.map((ans) => {
+    const q = questionMap.get(ans.questionId);
+    if (attempt.mode === "IMMEDIATE" && q) {
+      const sources = formatSources(q.sources);
+      return {
+        questionId: ans.questionId,
+        selectedIndex: ans.selectedIndex,
+        isCorrect: ans.isCorrect,
+        correctIndex: q.correctIndex,
+        explanation: q.explanation,
+        sources,
+        sourceUnavailableReason: sources.length === 0 ? "NO_GROUNDED_SOURCE" : null,
+      };
+    }
+    return {
+      questionId: ans.questionId,
+      selectedIndex: ans.selectedIndex,
+    };
+  });
+
+  return {
+    attempt: summary,
+    attemptStats: null,
+    questions: publicQuestions,
+    answers: recordedAnswers,
+    review: null,
   };
 }
