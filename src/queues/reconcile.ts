@@ -6,7 +6,7 @@ import { logger } from "../utils/logger.js";
 import { documentQueue, quizQueue } from "./queues.js";
 
 const STUCK_RECOVERY_AGE_MS = 2 * 60 * 1000;
-const STUCK_FAIL_AGE_MS = 15 * 60 * 1000;
+const STUCK_FAIL_AGE_MS = 25 * 60 * 1000;
 
 export async function reconcileStuckJobs(now: Date = new Date()): Promise<void> {
   const recoverBefore = new Date(now.getTime() - STUCK_RECOVERY_AGE_MS);

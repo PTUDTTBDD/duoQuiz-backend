@@ -23,7 +23,7 @@ const documentWorker = new Worker<ProcessDocumentJobData>(
     logger.info({ jobId: job.id, documentId: job.data.documentId, requestId: job.data.requestId }, "Processing document job");
     await processDocumentJob(job);
   },
-  { connection, concurrency: 2 },
+  { connection, concurrency: 2, lockDuration: 120_000 },
 );
 
 const quizWorker = new Worker<GenerateQuizJobData>(
@@ -35,11 +35,11 @@ const quizWorker = new Worker<GenerateQuizJobData>(
   { connection, concurrency: 3 },
 );
 
-documentWorker.on("failed", (job) => {
+documentWorker.on("failed", (job, err) => {
   if (!job) return;
   const maxAttempts = job.opts.attempts ?? 3;
   if (job.attemptsMade >= maxAttempts) {
-    void markDocumentJobFailed(job.data.documentId).catch(() => undefined);
+    void markDocumentJobFailed(job.data.documentId, err).catch(() => undefined);
   }
 });
 

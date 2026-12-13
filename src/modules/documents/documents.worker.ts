@@ -84,21 +84,49 @@ async function deleteSnapshotObject(snapshotKey: string | undefined) {
     .catch(() => undefined);
 }
 
-export async function markDocumentJobFailed(documentId: string) {
+const DEFAULT_FAILURE_CODE = "PDF_PROCESSING_FAILED";
+const DEFAULT_FAILURE_MESSAGE_SAFE = "Không xử lý được PDF. Vui lòng thử lại với tệp khác.";
+const CHUNK_INSERT_BATCH_SIZE = 500;
+
+export interface DocumentFailureInfo {
+  errorCode: string;
+  errorMessageSafe: string;
+  errorMessage: string;
+}
+
+function extractSafeDocumentFailure(error: unknown): DocumentFailureInfo | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const candidate = error as { safeErrorCode?: unknown; safeUserMessage?: unknown; message?: unknown };
+  if (typeof candidate.safeErrorCode === "string" && typeof candidate.safeUserMessage === "string") {
+    return {
+      errorCode: candidate.safeErrorCode,
+      errorMessageSafe: candidate.safeUserMessage,
+      errorMessage: typeof candidate.message === "string" ? candidate.message : candidate.safeErrorCode,
+    };
+  }
+  return undefined;
+}
+
+export async function markDocumentJobFailed(documentId: string, error?: unknown) {
+  const safe = extractSafeDocumentFailure(error);
+  const errorCode = safe?.errorCode ?? DEFAULT_FAILURE_CODE;
+  const errorMessageSafe = safe?.errorMessageSafe ?? DEFAULT_FAILURE_MESSAGE_SAFE;
+  const errorMessage = safe?.errorMessage ?? "PDF processing failed";
+
   await prisma.document.updateMany({
     where: { id: documentId, status: { not: "READY" }, ...notDeletingFilter },
     data: {
       status: "FAILED_PARSING",
-      errorCode: "PDF_PROCESSING_FAILED",
-      errorMessageSafe: "Không xử lý được PDF. Vui lòng thử lại với tệp khác.",
+      errorCode,
+      errorMessageSafe,
     },
   });
   await prisma.processingJob.updateMany({
     where: { documentId, status: { not: "COMPLETED" } },
     data: {
       status: "FAILED",
-      errorCode: "PDF_PROCESSING_FAILED",
-      errorMessage: "PDF processing failed",
+      errorCode,
+      errorMessage,
       finishedAt: new Date(),
     },
   });
@@ -236,9 +264,16 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
 
         await tx.documentChunk.deleteMany({ where: { documentId } });
         await tx.documentPage.deleteMany({ where: { documentId } });
-        for (const p of parsed.pages) {
-          const page = await tx.documentPage.create({
-            data: {
+        if (
+          typeof tx.documentPage.createMany === "function" &&
+          typeof tx.documentChunk.createMany === "function"
+        ) {
+          const pageRows: Prisma.DocumentPageCreateManyInput[] = [];
+          const chunkRows: Prisma.DocumentChunkCreateManyInput[] = [];
+          for (const p of parsed.pages) {
+            const pageId = randomUUID();
+            pageRows.push({
+              id: pageId,
               documentId,
               pageNumber: p.page_number,
               width: p.width,
@@ -247,13 +282,11 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
               textCharCount: p.text_char_count,
               isSkipped: p.is_skipped,
               skipReason: p.skip_reason,
-            },
-          });
-          for (const c of p.chunks) {
-            await tx.documentChunk.create({
-              data: {
+            });
+            for (const c of p.chunks) {
+              chunkRows.push({
                 documentId,
-                pageId: page.id,
+                pageId,
                 chunkIndex: c.chunk_index,
                 elementType: c.element_type,
                 content: c.content,
@@ -261,8 +294,44 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
                 bbox: c.bbox ?? Prisma.JsonNull,
                 imageStorageKey: c.image_storage_key ?? null,
                 metadata: (c.metadata as Prisma.InputJsonValue | undefined) ?? Prisma.JsonNull,
+              });
+            }
+          }
+          if (pageRows.length > 0) {
+            await tx.documentPage.createMany({ data: pageRows });
+          }
+          for (let i = 0; i < chunkRows.length; i += CHUNK_INSERT_BATCH_SIZE) {
+            await tx.documentChunk.createMany({ data: chunkRows.slice(i, i + CHUNK_INSERT_BATCH_SIZE) });
+          }
+        } else {
+          for (const p of parsed.pages) {
+            const page = await tx.documentPage.create({
+              data: {
+                documentId,
+                pageNumber: p.page_number,
+                width: p.width,
+                height: p.height,
+                imageStorageKey: p.image_storage_key,
+                textCharCount: p.text_char_count,
+                isSkipped: p.is_skipped,
+                skipReason: p.skip_reason,
               },
             });
+            for (const c of p.chunks) {
+              await tx.documentChunk.create({
+                data: {
+                  documentId,
+                  pageId: page.id,
+                  chunkIndex: c.chunk_index,
+                  elementType: c.element_type,
+                  content: c.content,
+                  contentHash: c.content_hash,
+                  bbox: c.bbox ?? Prisma.JsonNull,
+                  imageStorageKey: c.image_storage_key ?? null,
+                  metadata: (c.metadata as Prisma.InputJsonValue | undefined) ?? Prisma.JsonNull,
+                },
+              });
+            }
           }
         }
         await tx.document.update({
@@ -306,7 +375,7 @@ export async function processDocumentJob(job: Job<ProcessDocumentJobData>) {
 
     const final = error instanceof UnrecoverableError || job.attemptsMade + 1 >= (job.opts.attempts ?? 3);
     if (final) {
-      await markDocumentJobFailed(documentId);
+      await markDocumentJobFailed(documentId, error);
       await deleteSnapshotObject(activeSnapshotKey);
       await clearLiveDocumentProgress(documentId);
     } else {
