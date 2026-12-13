@@ -19,6 +19,7 @@ export interface GenerateQuizJobData {
   documentIds: string[];
   questionCount: number;
   difficulty: string;
+  customPrompt?: string;
   requestId?: string;
 }
 

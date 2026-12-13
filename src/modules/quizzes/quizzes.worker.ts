@@ -8,25 +8,67 @@ import { DELETING_MARKER, notDeletingFilter } from "../documents/documents.servi
 import { estimateLlmCostUsd } from "./llm/cost.js";
 import { createQuizGenerator, type QuizGenerationResult, type QuizGenerator } from "./llm/quiz.generator.js";
 import { extractJsonPayload, validateGeneratedQuiz } from "./llm/quiz.validator.js";
+import { extractFocusKeywords, extractRequestedPageRange, normalizeCustomPrompt } from "./prompt-analyzer.js";
 
 export interface QuizModelAttempt {
   generator: QuizGenerator;
   model: string;
 }
 
-function buildDefaultAttempts(): QuizModelAttempt[] {
+function appendOpenRouterAttempts(attempts: QuizModelAttempt[]) {
+  if (!env.OPENROUTER_API_KEY) return;
+  const openRouter = createQuizGenerator("openrouter");
+  if (env.OPENROUTER_QUIZ_MODEL) {
+    attempts.push({ generator: openRouter, model: env.OPENROUTER_QUIZ_MODEL });
+  }
+  if (
+    env.OPENROUTER_QUIZ_FALLBACK_MODEL &&
+    env.OPENROUTER_QUIZ_FALLBACK_MODEL !== env.OPENROUTER_QUIZ_MODEL
+  ) {
+    attempts.push({ generator: openRouter, model: env.OPENROUTER_QUIZ_FALLBACK_MODEL });
+  }
+}
+
+export function buildDefaultAttempts(): QuizModelAttempt[] {
   const primary = createQuizGenerator(env.LLM_PROVIDER);
   if (env.LLM_PROVIDER === "fake") {
     return [{ generator: primary, model: "fake-quiz-v1" }];
   }
 
-  const attempts: QuizModelAttempt[] = [{ generator: primary, model: env.LLM_MODEL }];
+  const attempts: QuizModelAttempt[] = [];
+
+  if (env.LLM_PROVIDER === "openrouter") {
+    appendOpenRouterAttempts(attempts);
+    if (env.GEMINI_API_KEY) {
+      const gemini = createQuizGenerator("gemini");
+      attempts.push({ generator: gemini, model: env.LLM_MODEL });
+    }
+    return attempts;
+  }
+
+  if (env.LLM_PROVIDER === "gemini") {
+    if (env.GEMINI_API_KEY) {
+      attempts.push({ generator: primary, model: env.LLM_MODEL });
+      if (env.LLM_FALLBACK_MODEL && env.LLM_FALLBACK_MODEL !== env.LLM_MODEL) {
+        attempts.push({ generator: primary, model: env.LLM_FALLBACK_MODEL });
+      }
+    }
+    // Zero-cost OpenRouter fallback when Gemini fails, hits 429 quota, or has no API key configured
+    appendOpenRouterAttempts(attempts);
+    if (env.OPENAI_API_KEY) {
+      attempts.push({ generator: createQuizGenerator("openai"), model: "gpt-4o-mini" });
+    }
+    if (attempts.length === 0) {
+      attempts.push({ generator: primary, model: env.LLM_MODEL });
+    }
+    return attempts;
+  }
+
+  attempts.push({ generator: primary, model: env.LLM_MODEL });
   if (env.LLM_FALLBACK_MODEL && env.LLM_FALLBACK_MODEL !== env.LLM_MODEL) {
     attempts.push({ generator: primary, model: env.LLM_FALLBACK_MODEL });
   }
-  if (env.LLM_PROVIDER === "gemini" && env.OPENAI_API_KEY) {
-    attempts.push({ generator: createQuizGenerator("openai"), model: "gpt-4o-mini" });
-  }
+  appendOpenRouterAttempts(attempts);
   return attempts;
 }
 
@@ -83,7 +125,7 @@ export async function processQuizJob(
   job: Job<GenerateQuizJobData>,
   deps?: { attempts?: QuizModelAttempt[] },
 ) {
-  const { quizSetId, userId, documentIds, questionCount, difficulty, requestId } = job.data;
+  const { quizSetId, userId, documentIds, questionCount, difficulty, customPrompt, requestId } = job.data;
 
   try {
     const quizSet = await prisma.quizSet.findFirst({
@@ -141,6 +183,9 @@ export async function processQuizJob(
     }));
 
     const effectiveDifficulty = difficulty || quizSet.difficulty || "mixed";
+    const effectiveCustomPrompt = normalizeCustomPrompt(customPrompt ?? quizSet.customPrompt);
+    const pageRange = effectiveCustomPrompt ? extractRequestedPageRange(effectiveCustomPrompt) : undefined;
+    const focusKeywords = effectiveCustomPrompt ? extractFocusKeywords(effectiveCustomPrompt) : [];
     const attempts = deps?.attempts ?? buildDefaultAttempts();
     let lastError: unknown;
 
@@ -159,6 +204,9 @@ export async function processQuizJob(
           difficulty: effectiveDifficulty,
           chunks: promptChunks,
           model: attempt.model,
+          customPrompt: effectiveCustomPrompt,
+          pageRange,
+          focusKeywords,
         });
 
         const estimatedCostUsd = estimateLlmCostUsd({
@@ -196,6 +244,7 @@ export async function processQuizJob(
           rawPayload,
           expectedCount: questionCount,
           allowedChunkIds: llmResult.usedChunkIds,
+          aliasToChunkId: llmResult.aliasToChunkId,
         });
 
         // H3 / R6 / S2: Lock referenced documents in canonical sorted UUID order (deadlock-free with DELETE),
@@ -289,6 +338,7 @@ export async function processQuizJob(
             estimatedCostUsd,
             droppedInvalidSourceRefs: validated.droppedInvalidSourceRefs,
             unverifiedSourceCount: validated.unverifiedSourceCount,
+            lengthBiasCount: validated.lengthBiasCount,
           },
           publishOutcome === "SUCCESS" ? "Quiz generation completed" : "Quiz generation did not publish",
         );

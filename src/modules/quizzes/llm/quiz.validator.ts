@@ -10,7 +10,7 @@ const rawQuestionSchema = z.object({
 });
 
 const rawQuizOutputSchema = z.object({
-  questions: z.array(rawQuestionSchema).min(1).max(25),
+  questions: z.array(rawQuestionSchema).min(1).max(30),
 });
 
 export interface ValidatedQuizQuestion {
@@ -26,37 +26,136 @@ export interface QuizValidationResult {
   questions: ValidatedQuizQuestion[];
   droppedInvalidSourceRefs: number;
   unverifiedSourceCount: number;
+  lengthBiasCount: number;
 }
 
 function normalizeOption(option: string): string {
   return option.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+function normalizeRawQuizPayload(rawPayload: unknown): unknown {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    return rawPayload;
+  }
+  const obj = rawPayload as Record<string, unknown>;
+  const rawQuestions = Array.isArray(obj.questions)
+    ? obj.questions
+    : Array.isArray(obj.q)
+      ? obj.q
+      : obj.questions;
+
+  if (!Array.isArray(rawQuestions)) {
+    return rawPayload;
+  }
+
+  return {
+    questions: rawQuestions.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const r = item as Record<string, unknown>;
+      return {
+        questionText: r.questionText ?? r.q,
+        options: r.options ?? r.o,
+        correctIndex: r.correctIndex ?? r.a,
+        explanation: r.explanation ?? r.e,
+        difficulty: r.difficulty ?? r.d ?? "medium",
+        sourceChunkIds: r.sourceChunkIds ?? r.s ?? [],
+      };
+    }),
+  };
+}
+
+function resolveChunkReference(rawRef: string, aliasToChunkId?: Map<string, string>): string {
+  if (!aliasToChunkId) return rawRef;
+  const stripped = rawRef.replace(/^\[|\]$/g, "").trim();
+  const direct = aliasToChunkId.get(stripped);
+  if (direct) return direct;
+  const upper = aliasToChunkId.get(stripped.toUpperCase());
+  if (upper) return upper;
+  return stripped;
+}
+
+function shuffleQuestionOptions(
+  options: [string, string, string, string],
+  correctIndex: number,
+): { options: [string, string, string, string]; correctIndex: number } {
+  const indexed = options.map((text, idx) => ({ text, isCorrect: idx === correctIndex }));
+  for (let i = indexed.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [indexed[i], indexed[j]] = [indexed[j], indexed[i]];
+  }
+  const newCorrectIndex = indexed.findIndex((item) => item.isCorrect);
+  return {
+    options: [indexed[0].text, indexed[1].text, indexed[2].text, indexed[3].text],
+    correctIndex: newCorrectIndex >= 0 ? newCorrectIndex : 0,
+  };
+}
+
+function isLengthBiasedQuestion(options: [string, string, string, string], correctIndex: number): boolean {
+  const correctLen = options[correctIndex].length;
+  let distractorSum = 0;
+  for (let i = 0; i < options.length; i += 1) {
+    if (i !== correctIndex) distractorSum += options[i].length;
+  }
+  const avgDistractorLen = distractorSum / 3;
+  return correctLen > avgDistractorLen * 1.6 && correctLen - avgDistractorLen >= 25;
+}
+
+function sanitizeUnescapedBackslashesInJson(raw: string): string {
+  // Repair invalid JSON backslash escapes commonly emitted in LaTeX commands (e.g. \frac, \infty, \sqrt, \mathbb)
+  return raw.replace(/\\([^"\\/bfnrtu])/g, "\\\\$1");
+}
+
 export function extractJsonPayload(rawText: string): unknown {
   const trimmed = rawText.trim();
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  const candidate = fenced ? fenced[1] : trimmed;
-  return JSON.parse(candidate);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    // Try extracting outermost JSON object if LLM added brief leading/trailing prose
+    const firstBrace = candidate.indexOf("{");
+    const lastBrace = candidate.lastIndexOf("}");
+    const sliced =
+      firstBrace >= 0 && lastBrace > firstBrace
+        ? candidate.slice(firstBrace, lastBrace + 1)
+        : candidate;
+
+    try {
+      return JSON.parse(sliced);
+    } catch {
+      return JSON.parse(sanitizeUnescapedBackslashesInJson(sliced));
+    }
+  }
 }
 
 export function validateGeneratedQuiz(params: {
   rawPayload: unknown;
   expectedCount: number;
   allowedChunkIds: Set<string>;
+  aliasToChunkId?: Map<string, string>;
+  shuffleOptions?: boolean;
 }): QuizValidationResult {
-  const parsed = rawQuizOutputSchema.parse(params.rawPayload);
+  const parsed = rawQuizOutputSchema.parse(normalizeRawQuizPayload(params.rawPayload));
 
-  if (parsed.questions.length !== params.expectedCount) {
+  if (
+    parsed.questions.length < params.expectedCount ||
+    parsed.questions.length > params.expectedCount + 3
+  ) {
     throw new Error(
       `Expected ${params.expectedCount} questions, received ${parsed.questions.length}`,
     );
   }
 
+  const trimmedQuestions = parsed.questions.slice(0, params.expectedCount);
+  const shouldShuffle = params.shuffleOptions ?? true;
+
   let droppedInvalidSourceRefs = 0;
   let unverifiedSourceCount = 0;
+  let lengthBiasCount = 0;
   const seenQuestions = new Set<string>();
 
-  const questions: ValidatedQuizQuestion[] = parsed.questions.map((q, index) => {
+  const questions: ValidatedQuizQuestion[] = trimmedQuestions.map((q, index) => {
     const normalizedQuestion = normalizeOption(q.questionText);
     if (seenQuestions.has(normalizedQuestion)) {
       throw new Error(`Duplicate question text at index ${index}`);
@@ -70,7 +169,8 @@ export function validateGeneratedQuiz(params: {
 
     const validChunkIds: string[] = [];
     const seenChunkIds = new Set<string>();
-    for (const chunkId of q.sourceChunkIds) {
+    for (const rawChunkRef of q.sourceChunkIds) {
+      const chunkId = resolveChunkReference(rawChunkRef, params.aliasToChunkId);
       if (params.allowedChunkIds.has(chunkId)) {
         if (!seenChunkIds.has(chunkId)) {
           seenChunkIds.add(chunkId);
@@ -85,10 +185,19 @@ export function validateGeneratedQuiz(params: {
       unverifiedSourceCount += 1;
     }
 
+    const rawTuple = q.options as [string, string, string, string];
+    const arranged = shouldShuffle
+      ? shuffleQuestionOptions(rawTuple, q.correctIndex)
+      : { options: rawTuple, correctIndex: q.correctIndex };
+
+    if (isLengthBiasedQuestion(arranged.options, arranged.correctIndex)) {
+      lengthBiasCount += 1;
+    }
+
     return {
       questionText: q.questionText,
-      options: q.options as [string, string, string, string],
-      correctIndex: q.correctIndex,
+      options: arranged.options,
+      correctIndex: arranged.correctIndex,
       explanation: q.explanation,
       difficulty: q.difficulty,
       sourceChunkIds: validChunkIds,
@@ -99,5 +208,6 @@ export function validateGeneratedQuiz(params: {
     questions,
     droppedInvalidSourceRefs,
     unverifiedSourceCount,
+    lengthBiasCount,
   };
 }
