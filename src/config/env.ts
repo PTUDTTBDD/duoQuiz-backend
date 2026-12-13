@@ -36,6 +36,7 @@ const envSchema = z.object({
   S3_ACCESS_KEY: z.string().default("minioadmin"),
   S3_SECRET_KEY: z.string().default("minioadmin"),
   DOCLING_SERVICE_URL: z.string().default("http://localhost:8001"),
+  MAX_PDF_PAGES: z.coerce.number().int().min(1).default(250),
   GEMINI_API_KEY: z.string().optional().default(""),
   OPENAI_API_KEY: z.string().optional().default(""),
   LLM_PROVIDER: z.enum(["gemini", "openai", "fake"]).default("gemini"),

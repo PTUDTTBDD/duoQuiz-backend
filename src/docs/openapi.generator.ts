@@ -40,6 +40,13 @@ const ErrorEnvelopeSchema = z
   })
   .openapi("ErrorEnvelope");
 
+const DocumentLimitsSchema = z
+  .object({
+    maxPdfPages: z.number().int().positive(),
+    maxPdfSizeBytes: z.number().int().positive(),
+  })
+  .openapi("DocumentLimits");
+
 const HealthResponseSchema = z
   .object({
     status: z.enum(["ok", "degraded"]),
@@ -51,6 +58,7 @@ const HealthResponseSchema = z
       storage: z.enum(["ok", "degraded", "down"]),
       docling: z.enum(["ok", "degraded", "down"]),
     }),
+    limits: DocumentLimitsSchema,
   })
   .openapi("HealthResponse");
 
@@ -142,6 +150,7 @@ export function buildOpenApiDocument() {
         content: { "application/json": { schema: HealthResponseSchema, example: {
           status: "ok", service: "duoquiz-backend", timestamp: "2026-11-21T10:00:00.000Z",
           dependencies: { postgres: "ok", redis: "ok", storage: "ok", docling: "ok" },
+          limits: { maxPdfPages: 250, maxPdfSizeBytes: 25 * 1024 * 1024 },
         } } },
       },
       503: {
@@ -279,6 +288,20 @@ export function buildOpenApiDocument() {
     request: { body: requestBody(createDocumentSchema, { subjectId: exampleSubject.id, originalFilename: "lecture-01.pdf", mimeType: "application/pdf", sizeBytes: 102400 }) },
     responses: { 201: jsonResponse(z.object({ document: documentSchema, uploadUrl: z.string(), uploadMethod: z.string(), uploadHeaders: z.record(z.string()), uploadExpiresInSeconds: z.number() }), "Created", { document: documentExample, uploadUrl: "<presigned-put-url>", uploadMethod: "PUT", uploadHeaders: { "Content-Type": "application/pdf" }, uploadExpiresInSeconds: 300 }), 400: errorResponse, 401: errorResponse, 404: errorResponse } });
   registry.registerPath({ method: "get", path: "/api/v1/documents", tags: ["Documents"], summary: "List owned PDFs", security: [{ BearerAuth: [] }], request: { query: listDocumentsQuerySchema }, responses: { 200: jsonResponse(z.object({ documents: z.array(documentSchema) }), "Owned documents", { documents: [documentExample] }), 400: errorResponse, 401: errorResponse, 404: errorResponse } });
+  registry.registerPath({
+    method: "get",
+    path: "/api/v1/documents/limits",
+    tags: ["Documents"],
+    summary: "Get server-configured PDF upload limits (maxPdfPages & maxPdfSizeBytes)",
+    security: [{ BearerAuth: [] }],
+    responses: {
+      200: jsonResponse(DocumentLimitsSchema, "PDF upload limits", {
+        maxPdfPages: 250,
+        maxPdfSizeBytes: 25 * 1024 * 1024,
+      }),
+      401: errorResponse,
+    },
+  });
   registry.registerPath({ method: "get", path: "/api/v1/documents/{documentId}", tags: ["Documents"], summary: "Document details, skipped pages, and pre-signed WebP URLs", security: [{ BearerAuth: [] }], request: { params: documentParamsSchema }, responses: { 200: jsonResponse(z.object({ document: documentSchema, pages: z.array(z.object({ pageNumber: z.number(), width: z.number().optional(), height: z.number().optional(), isSkipped: z.boolean(), skipReason: z.string().nullable(), imageUrl: z.string().optional(), imageExpiresInSeconds: z.number().optional() })) }), "Document details", { document: documentExample, pages: [] }), 400: errorResponse, 401: errorResponse, 404: errorResponse } });
   registry.registerPath({ method: "post", path: "/api/v1/documents/{documentId}/process", tags: ["Documents"], summary: "Verify uploaded object and enqueue PDF processing (supports ?force=true for re-parse)", security: [{ BearerAuth: [] }], request: { params: documentParamsSchema, query: processDocumentQuerySchema }, responses: { 202: jsonResponse(z.object({ document: documentSchema, queued: z.boolean() }), "Queued or already processing", { document: { ...documentExample, status: "QUEUED" }, queued: true }), 400: errorResponse, 401: errorResponse, 404: errorResponse, 409: errorResponse, 503: errorResponse } });
   registry.registerPath({ method: "get", path: "/api/v1/documents/{documentId}/status", tags: ["Documents"], summary: "Poll live processing status", security: [{ BearerAuth: [] }], request: { params: documentParamsSchema }, responses: { 200: jsonResponse(z.object({ document: documentSchema, progress: z.number(), stage: z.string().optional(), stageLabel: z.string().optional(), processedPages: z.number().int().nonnegative().optional(), totalPages: z.number().int().nonnegative().optional() }), "Status", { document: { ...documentExample, status: "READY", pageCount: 3, skippedPages: [{ page_number: 2, reason: "TABLE_OF_CONTENTS" }] }, progress: 100, stage: "READY", stageLabel: "Hoàn tất, sẵn sàng tạo câu hỏi bám nguồn", processedPages: 3, totalPages: 3 }), 400: errorResponse, 401: errorResponse, 404: errorResponse } });

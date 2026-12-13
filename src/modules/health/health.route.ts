@@ -51,6 +51,10 @@ healthRouter.get("/", async (_req, res) => {
     service: "duoquiz-backend",
     timestamp: new Date().toISOString(),
     dependencies,
+    limits: {
+      maxPdfPages: env.MAX_PDF_PAGES,
+      maxPdfSizeBytes: 25 * 1024 * 1024,
+    },
   });
 });
 

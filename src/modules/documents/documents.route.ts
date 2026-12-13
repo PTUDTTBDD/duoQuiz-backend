@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { env } from "../../config/env.js";
 import { authMiddleware } from "../../middlewares/auth.middleware.js";
 import { validateBody } from "../../middlewares/validate.middleware.js";
 import { asyncHandler } from "../../utils/async-handler.js";
@@ -14,6 +15,12 @@ documentsRouter.get("/", asyncHandler(async (req, res) => {
   const { subjectId } = listDocumentsQuerySchema.parse(req.query);
   res.json(await listDocuments(req.userId!, subjectId));
 }));
+documentsRouter.get("/limits", (_req, res) => {
+  res.json({
+    maxPdfPages: env.MAX_PDF_PAGES,
+    maxPdfSizeBytes: 25 * 1024 * 1024,
+  });
+});
 documentsRouter.get("/:documentId", asyncHandler(async (req, res) => {
   const { documentId } = documentParamsSchema.parse(req.params);
   res.json(await getDocument(req.userId!, documentId));
