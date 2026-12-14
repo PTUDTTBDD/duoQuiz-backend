@@ -52,7 +52,7 @@ const envSchema = z
       .default("gemini"),
     LLM_MODEL: z.string().default("gemini-3.5-flash-lite"),
     LLM_FALLBACK_MODEL: z.string().default("gemini-3.5-flash"),
-    LLM_PROMPT_VERSION: z.string().default("quiz-v1"),
+    LLM_PROMPT_VERSION: z.string().default("quiz-v2"),
   })
   .superRefine((value, ctx) => {
     if (value.NODE_ENV !== "production") return;

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { analyzeCustomPrompt, type AnalyzableChunk } from "../../src/modules/quizzes/prompt-analyzer.js";
+import { buildQuizGenerationPrompt } from "../../src/modules/quizzes/llm/prompt.js";
+import {
+  analyzeCustomPrompt,
+  detectDocumentDominantLanguage,
+  type AnalyzableChunk,
+} from "../../src/modules/quizzes/prompt-analyzer.js";
 
 const SAMPLE_CHUNKS: AnalyzableChunk[] = [
   { id: "c1", pageNumber: 1, elementType: "heading", content: "# Chapter 3: Transport Layer" },
@@ -102,6 +107,69 @@ describe("Hybrid chat prompt analyzer & guardrails", () => {
     if (!res.ok) {
       expect(res.code).toBe("PROMPT_NO_MATCHING_CONTENT");
       expect(res.assistantMessage).toContain("154");
+    }
+  });
+
+  it("extracts language directives cleanly without polluting focusKeywords or falsely forcing easy difficulty", () => {
+    const resEn = analyzeCustomPrompt({
+      customPrompt: "Hãy tạo các câu hỏi quiz bằng ngôn ngữ gốc của tài liệu (tiếng anh)",
+      requestedQuestionCount: 10,
+      requestedDifficulty: "mixed",
+      chunks: SAMPLE_CHUNKS,
+      maxAvailablePage: 154,
+    });
+
+    expect(resEn.ok).toBe(true);
+    if (resEn.ok) {
+      expect(resEn.outputLanguage).toBe("en");
+      expect(resEn.focusKeywords).toEqual([]);
+      expect(resEn.effectiveDifficulty).toBe("mixed");
+    }
+
+    const resSource = analyzeCustomPrompt({
+      customPrompt: "Tạo câu hỏi theo ngôn ngữ gốc của tài liệu để ôn thi cuối kỳ",
+      requestedQuestionCount: 10,
+      requestedDifficulty: "hard",
+      chunks: SAMPLE_CHUNKS,
+      maxAvailablePage: 154,
+    });
+
+    expect(resSource.ok).toBe(true);
+    if (resSource.ok) {
+      expect(resSource.outputLanguage).toBe("source");
+      expect(resSource.focusKeywords).toEqual([]);
+      // Must NOT confuse "để" with "dễ" (easy)!
+      expect(resSource.effectiveDifficulty).toBe("hard");
+    }
+
+    expect(detectDocumentDominantLanguage(SAMPLE_CHUNKS)).toBe("en");
+
+    const promptBuilt = buildQuizGenerationPrompt({
+      subjectName: "Computer Networking",
+      questionCount: 5,
+      difficulty: "mixed",
+      customPrompt: "Tạo câu hỏi theo ngôn ngữ gốc của tài liệu",
+      chunks: SAMPLE_CHUNKS.map((c) => ({
+        ...c,
+        documentId: "doc-1",
+        documentName: "Chapter_3.pdf",
+      })),
+    });
+
+    expect(promptBuilt.resolvedLanguage).toBe("en");
+    expect(promptBuilt.userPrompt).toContain("OUTPUT LANGUAGE (MANDATORY FOR THIS SESSION): English ONLY");
+
+    const resMixed = analyzeCustomPrompt({
+      customPrompt: "Tạo câu hỏi tiếng Anh, giải thích tiếng Việt",
+      requestedQuestionCount: 10,
+      requestedDifficulty: "mixed",
+      chunks: SAMPLE_CHUNKS,
+      maxAvailablePage: 154,
+    });
+    expect(resMixed.ok).toBe(true);
+    if (resMixed.ok) {
+      expect(resMixed.outputLanguage).toBe("en_q_vi_e");
+      expect(resMixed.focusKeywords).toEqual([]);
     }
   });
 });

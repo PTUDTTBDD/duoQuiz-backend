@@ -8,7 +8,12 @@ import { DELETING_MARKER, notDeletingFilter } from "../documents/documents.servi
 import { estimateLlmCostUsd } from "./llm/cost.js";
 import { createQuizGenerator, type QuizGenerationResult, type QuizGenerator } from "./llm/quiz.generator.js";
 import { extractJsonPayload, validateGeneratedQuiz } from "./llm/quiz.validator.js";
-import { extractFocusKeywords, extractRequestedPageRange, normalizeCustomPrompt } from "./prompt-analyzer.js";
+import {
+  extractFocusKeywords,
+  extractRequestedLanguage,
+  extractRequestedPageRange,
+  normalizeCustomPrompt,
+} from "./prompt-analyzer.js";
 
 export interface QuizModelAttempt {
   generator: QuizGenerator;
@@ -184,6 +189,7 @@ export async function processQuizJob(
 
     const effectiveDifficulty = difficulty || quizSet.difficulty || "mixed";
     const effectiveCustomPrompt = normalizeCustomPrompt(customPrompt ?? quizSet.customPrompt);
+    const outputLanguage = effectiveCustomPrompt ? extractRequestedLanguage(effectiveCustomPrompt) : undefined;
     const pageRange = effectiveCustomPrompt ? extractRequestedPageRange(effectiveCustomPrompt) : undefined;
     const focusKeywords = effectiveCustomPrompt ? extractFocusKeywords(effectiveCustomPrompt) : [];
     const attempts = deps?.attempts ?? buildDefaultAttempts();
@@ -205,6 +211,7 @@ export async function processQuizJob(
           chunks: promptChunks,
           model: attempt.model,
           customPrompt: effectiveCustomPrompt,
+          outputLanguage,
           pageRange,
           focusKeywords,
         });
@@ -245,6 +252,7 @@ export async function processQuizJob(
           expectedCount: questionCount,
           allowedChunkIds: llmResult.usedChunkIds,
           aliasToChunkId: llmResult.aliasToChunkId,
+          expectedLanguage: llmResult.resolvedLanguage,
         });
 
         // H3 / R6 / S2: Lock referenced documents in canonical sorted UUID order (deadlock-free with DELETE),
@@ -339,6 +347,7 @@ export async function processQuizJob(
             droppedInvalidSourceRefs: validated.droppedInvalidSourceRefs,
             unverifiedSourceCount: validated.unverifiedSourceCount,
             lengthBiasCount: validated.lengthBiasCount,
+            mathRigorIssueCount: validated.mathRigorIssueCount,
           },
           publishOutcome === "SUCCESS" ? "Quiz generation completed" : "Quiz generation did not publish",
         );

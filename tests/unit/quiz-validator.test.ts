@@ -168,4 +168,69 @@ describe("quiz.validator", () => {
       }),
     ).toThrow();
   });
+
+  it("enforces expectedLanguage='en' by rejecting Vietnamese output and accepting English output", () => {
+    expect(() =>
+      validateGeneratedQuiz({
+        expectedCount: 1,
+        allowedChunkIds,
+        expectedLanguage: "en",
+        rawPayload: {
+          questions: [
+            {
+              q: "Khóa chính trong mô hình quan hệ có tính chất nào?",
+              o: ["Duy nhất và không NULL", "Có thể trùng lặp", "Luôn là kiểu chuỗi", "Chỉ có một thuộc tính"],
+              a: 0,
+              e: "Khóa chính định danh duy nhất mỗi bộ trong quan hệ.",
+              d: "medium",
+              s: ["chunk-1"],
+            },
+          ],
+        },
+      }),
+    ).toThrow(/Language mismatch/);
+
+    const okEn = validateGeneratedQuiz({
+      expectedCount: 1,
+      allowedChunkIds,
+      expectedLanguage: "en",
+      rawPayload: {
+        questions: [
+          {
+            q: "Which property must a primary key satisfy in the relational model?",
+            o: [
+              "Uniquely identifies each tuple and disallows NULL values",
+              "Allows duplicate values across distinct relation tuples",
+              "Must always consist of a single integer attribute",
+              "Can contain NULL values in referencing foreign keys",
+            ],
+            a: 0,
+            e: "Entity integrity requires primary key values to be unique and non-null.",
+            d: "medium",
+            s: ["chunk-1"],
+          },
+        ],
+      },
+    });
+    expect(okEn.questions).toHaveLength(1);
+
+    const okMixed = validateGeneratedQuiz({
+      expectedCount: 1,
+      allowedChunkIds,
+      expectedLanguage: "en_q_vi_e",
+      rawPayload: {
+        questions: [
+          {
+            q: "Which operator selects rows satisfying a predicate in relational algebra?",
+            o: ["SELECT ($\\sigma$)", "PROJECT ($\\pi$)", "RENAME ($\\rho$)", "UNION ($\\cup$)"],
+            a: 0,
+            e: "Phép chọn SELECT lọc các bộ thỏa mãn điều kiện logic.",
+            d: "easy",
+            s: ["chunk-1"],
+          },
+        ],
+      },
+    });
+    expect(okMixed.questions).toHaveLength(1);
+  });
 });
