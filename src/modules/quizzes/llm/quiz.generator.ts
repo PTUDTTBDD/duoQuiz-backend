@@ -1,8 +1,8 @@
 import { GoogleGenAI } from "@google/genai";
 import OpenAI from "openai";
 import { env } from "../../../config/env.js";
-import type { PageRangeFilter } from "../prompt-analyzer.js";
-import type { PromptChunk } from "./prompt.js";
+import type { PageRangeFilter, QuizOutputLanguage } from "../prompt-analyzer.js";
+import type { PromptChunk, ResolvedOutputLanguage } from "./prompt.js";
 import { buildQuizGenerationPrompt } from "./prompt.js";
 
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
@@ -43,6 +43,7 @@ export interface QuizGenerationInput {
   chunks: PromptChunk[];
   model: string;
   customPrompt?: string;
+  outputLanguage?: QuizOutputLanguage;
   pageRange?: PageRangeFilter;
   focusKeywords?: string[];
 }
@@ -54,6 +55,7 @@ export interface QuizGenerationResult {
   rawText?: string;
   usedChunkIds: Set<string>;
   aliasToChunkId?: Map<string, string>;
+  resolvedLanguage?: ResolvedOutputLanguage;
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
@@ -78,7 +80,8 @@ export class GeminiQuizGenerator implements QuizGenerator {
     if (!this.apiKey) {
       throw new Error("GEMINI_API_KEY is not configured");
     }
-    const { systemPrompt, userPrompt, usedChunkIds, aliasToChunkId } = buildQuizGenerationPrompt(input);
+    const { systemPrompt, userPrompt, usedChunkIds, aliasToChunkId, resolvedLanguage } =
+      buildQuizGenerationPrompt(input);
     const ai = new GoogleGenAI({ apiKey: this.apiKey });
     const started = Date.now();
     const thinkingBudget = input.difficulty === "hard" ? 512 : 0;
@@ -120,6 +123,7 @@ export class GeminiQuizGenerator implements QuizGenerator {
       rawText: response.text ?? "",
       usedChunkIds,
       aliasToChunkId,
+      resolvedLanguage,
       inputTokens: usage?.promptTokenCount ?? 0,
       outputTokens: usage?.candidatesTokenCount ?? 0,
       cachedTokens: usage?.cachedContentTokenCount ?? 0,
@@ -172,7 +176,8 @@ export class OpenRouterQuizGenerator implements QuizGenerator {
       throw new Error("OPENROUTER_API_KEY is not configured");
     }
 
-    const { systemPrompt, userPrompt, usedChunkIds, aliasToChunkId } = buildQuizGenerationPrompt(input);
+    const { systemPrompt, userPrompt, usedChunkIds, aliasToChunkId, resolvedLanguage } =
+      buildQuizGenerationPrompt(input);
     const body: Record<string, unknown> = {
       model: input.model,
       temperature: 0.25,
@@ -238,6 +243,7 @@ export class OpenRouterQuizGenerator implements QuizGenerator {
           rawText: extractOpenRouterContent(data),
           usedChunkIds,
           aliasToChunkId,
+          resolvedLanguage,
           inputTokens: data.usage?.prompt_tokens ?? 0,
           outputTokens: data.usage?.completion_tokens ?? 0,
           cachedTokens: data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
@@ -274,7 +280,8 @@ export class OpenAiQuizGenerator implements QuizGenerator {
     if (!this.apiKey) {
       throw new Error("OPENAI_API_KEY is not configured");
     }
-    const { systemPrompt, userPrompt, usedChunkIds, aliasToChunkId } = buildQuizGenerationPrompt(input);
+    const { systemPrompt, userPrompt, usedChunkIds, aliasToChunkId, resolvedLanguage } =
+      buildQuizGenerationPrompt(input);
     const client = new OpenAI({ apiKey: this.apiKey });
     const started = Date.now();
     const completion = await client.chat.completions.create({
@@ -295,6 +302,7 @@ export class OpenAiQuizGenerator implements QuizGenerator {
       rawText: completion.choices[0]?.message?.content ?? "",
       usedChunkIds,
       aliasToChunkId,
+      resolvedLanguage,
       inputTokens: completion.usage?.prompt_tokens ?? 0,
       outputTokens: completion.usage?.completion_tokens ?? 0,
       cachedTokens: completion.usage?.prompt_tokens_details?.cached_tokens ?? 0,

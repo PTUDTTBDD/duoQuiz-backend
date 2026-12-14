@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { hasVietnameseDiacritics } from "../prompt-analyzer.js";
+import type { ResolvedOutputLanguage } from "./prompt.js";
 
 const rawQuestionSchema = z.object({
   questionText: z.string().trim().min(5).max(1000),
@@ -27,6 +29,7 @@ export interface QuizValidationResult {
   droppedInvalidSourceRefs: number;
   unverifiedSourceCount: number;
   lengthBiasCount: number;
+  mathRigorIssueCount: number;
 }
 
 function normalizeOption(option: string): string {
@@ -90,6 +93,17 @@ function shuffleQuestionOptions(
   };
 }
 
+function hasVerticalAsymptoteDiscontinuityFallacy(explanation: string): boolean {
+  const lower = explanation.toLowerCase();
+  const mentionsVerticalAsymptote = /tiệm\s*cận\s*đứng|vertical\s+asymptote/.test(lower);
+  const blamesDiscontinuity =
+    /(?:do|vì|bởi)\s+(?:hàm\s*số\s*)?(?:gián\s*đoạn|không\s*xác\s*định)|because\s+it\s+is\s+(?:discontinuous|undefined)/.test(
+      lower,
+    );
+  const mentionsInfinityLimit = /\\infty|∞|vô\s*cực|vô\s*cùng|infinity/.test(lower);
+  return mentionsVerticalAsymptote && blamesDiscontinuity && !mentionsInfinityLimit;
+}
+
 function isLengthBiasedQuestion(options: [string, string, string, string], correctIndex: number): boolean {
   const correctLen = options[correctIndex].length;
   let distractorSum = 0;
@@ -135,6 +149,7 @@ export function validateGeneratedQuiz(params: {
   allowedChunkIds: Set<string>;
   aliasToChunkId?: Map<string, string>;
   shuffleOptions?: boolean;
+  expectedLanguage?: ResolvedOutputLanguage;
 }): QuizValidationResult {
   const parsed = rawQuizOutputSchema.parse(normalizeRawQuizPayload(params.rawPayload));
 
@@ -153,6 +168,7 @@ export function validateGeneratedQuiz(params: {
   let droppedInvalidSourceRefs = 0;
   let unverifiedSourceCount = 0;
   let lengthBiasCount = 0;
+  let mathRigorIssueCount = 0;
   const seenQuestions = new Set<string>();
 
   const questions: ValidatedQuizQuestion[] = trimmedQuestions.map((q, index) => {
@@ -194,6 +210,10 @@ export function validateGeneratedQuiz(params: {
       lengthBiasCount += 1;
     }
 
+    if (hasVerticalAsymptoteDiscontinuityFallacy(q.explanation)) {
+      mathRigorIssueCount += 1;
+    }
+
     return {
       questionText: q.questionText,
       options: arranged.options,
@@ -204,10 +224,38 @@ export function validateGeneratedQuiz(params: {
     };
   });
 
+  if (params.expectedLanguage === "en") {
+    const viCount = questions.filter((q) => {
+      const viOptionCount = q.options.filter((opt) => hasVietnameseDiacritics(opt)).length;
+      return (
+        hasVietnameseDiacritics(q.questionText) ||
+        viOptionCount >= 2 ||
+        hasVietnameseDiacritics(q.explanation)
+      );
+    }).length;
+    if (viCount >= Math.ceil(questions.length * 0.5)) {
+      throw new Error(
+        `Language mismatch: expected English output, received ${viCount}/${questions.length} Vietnamese questions`,
+      );
+    }
+  } else if (params.expectedLanguage === "en_q_vi_e") {
+    const viQuestionCount = questions.filter(
+      (q) =>
+        hasVietnameseDiacritics(q.questionText) ||
+        q.options.filter((opt) => hasVietnameseDiacritics(opt)).length >= 2,
+    ).length;
+    if (viQuestionCount >= Math.ceil(questions.length * 0.5)) {
+      throw new Error(
+        `Language mismatch: expected English questions, received ${viQuestionCount}/${questions.length} Vietnamese questions`,
+      );
+    }
+  }
+
   return {
     questions,
     droppedInvalidSourceRefs,
     unverifiedSourceCount,
     lengthBiasCount,
+    mathRigorIssueCount,
   };
 }

@@ -1,4 +1,5 @@
 export type QuizDifficulty = "easy" | "medium" | "hard" | "mixed";
+export type QuizOutputLanguage = "vi" | "en" | "source" | "en_q_vi_e" | "bilingual";
 
 export interface PageRangeFilter {
   start: number;
@@ -24,6 +25,7 @@ export interface PromptAnalysisSuccess {
   normalizedPrompt?: string;
   effectiveQuestionCount: number;
   effectiveDifficulty: QuizDifficulty;
+  outputLanguage?: QuizOutputLanguage;
   pageRange?: PageRangeFilter;
   focusKeywords: string[];
   assistantSummary?: string;
@@ -53,20 +55,102 @@ const STOP_WORDS = new Set([
   "tao", "sinh", "cho", "toi", "minh", "ban", "giup", "hay", "muon", "can", "mot", "bo", "bai",
   "quiz", "trac", "nghiem", "cau", "hoi", "dap", "an", "lua", "chon", "ve", "phan", "muc", "chuong",
   "trang", "page", "pages", "tu", "den", "toi", "va", "hoac", "voi", "cua", "trong", "tai", "lieu",
-  "slide", "pdf", "giang", "tap", "trung", "uu", "tien", "nhieu", "it", "hon", "chi", "gom", "bao",
+  "slide", "slides", "pdf", "giang", "tap", "trung", "uu", "tien", "nhieu", "it", "hon", "chi", "gom", "bao",
   "de", "co", "ban", "trung", "binh", "kho", "nang", "cao", "van", "dung", "tinh", "huong", "thuc",
   "te", "ly", "thuyet", "khai", "niem", "trong", "tam", "bay", "nham", "lan", "hon", "hop", "cac",
-  "nhung", "nhu", "the", "nao", "la", "duoc", "khong", "co", "hay", "nhat", "on", "tap", "thi",
-  "kiem", "tra", "luyen", "them", "giai", "thich", "chi", "tiet", "ngan", "gon", "create", "generate",
-  "make", "questions", "question", "about", "focus", "only", "from", "to", "easy", "medium", "hard",
-  "mixed", "with", "and", "the", "for", "on", "in", "of",
+  "nhung", "nhu", "the", "nao", "la", "duoc", "khong", "hay", "nhat", "on", "thi", "cuoi", "giua", "ky",
+  "kiem", "tra", "luyen", "them", "giai", "thich", "chi", "tiet", "ngan", "gon", "dai", "tuong", "duong",
+  "bang", "ngon", "ngu", "goc", "tieng", "anh", "viet", "song", "theo", "giu", "nguyen", "dich", "sang",
+  "chuan", "ro", "rang", "sat", "bam", "toan", "tat", "ca", "moi", "do", "muc", "phong", "cach", "kieu",
+  "dang", "nhe", "nha", "nay", "kia", "hoc", "mon", "ra", "lam", "xem", "lai", "chinh", "xac",
+  "create", "generate", "make", "write", "written", "questions", "question", "answers", "answer",
+  "options", "option", "choices", "explanation", "explanations", "about", "focus", "only", "from",
+  "to", "easy", "medium", "hard", "mixed", "with", "and", "the", "for", "on", "in", "of", "by",
+  "english", "vietnamese", "bilingual", "language", "original", "source", "same", "as", "document",
+  "documents", "material", "using", "use", "keep", "strictly", "please", "short", "detailed",
 ]);
 
 const GENERIC_STYLE_HINTS = [
   "khai niem", "trong tam", "tinh huong", "van dung", "ly thuyet", "cau bay", "de nham",
   "tong hop", "on thi", "co ban", "nang cao", "thuc te", "giai thich", "chi tiet",
   "cong thuc", "bai tap", "so sanh", "phan biet", "dinh nghia", "vi du", "toan bo",
+  "ngon ngu goc", "ngon ngu tai lieu", "ngon ngu cua tai lieu", "tieng anh", "tieng viet",
+  "song ngu", "original language", "source language", "same language",
 ];
+
+const VIETNAMESE_DIACRITIC_RE =
+  /[ăâđêôơưàáạảãằắặẳẵầấậẩẫèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/i;
+
+const VIETNAMESE_DIACRITIC_GLOBAL_RE =
+  /[ăâđêôơưàáạảãằắặẳẵầấậẩẫèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/gi;
+
+export function hasVietnameseDiacritics(input: string): boolean {
+  return VIETNAMESE_DIACRITIC_RE.test(input);
+}
+
+export function detectDocumentDominantLanguage(chunks: Array<{ content: string }>): "vi" | "en" {
+  let totalLetters = 0;
+  let viDiacritics = 0;
+  for (const chunk of chunks) {
+    const letters = chunk.content.match(/\p{L}/gu);
+    if (letters) totalLetters += letters.length;
+    const diacritics = chunk.content.match(VIETNAMESE_DIACRITIC_GLOBAL_RE);
+    if (diacritics) viDiacritics += diacritics.length;
+    if (totalLetters >= 12_000) break;
+  }
+  if (totalLetters === 0) return "vi";
+  return viDiacritics / totalLetters >= 0.015 ? "vi" : "en";
+}
+
+export function extractRequestedLanguage(prompt: string): QuizOutputLanguage | undefined {
+  const norm = stripAccents(prompt).toLowerCase();
+
+  // Mixed: English questions + Vietnamese explanation
+  const hasEnQuestions =
+    /(?:cau\s*hoi|dap\s*an|questions?).{0,24}(?:tieng\s*anh|english)|(?:tieng\s*anh|english).{0,24}(?:cau\s*hoi|questions?)/.test(
+      norm,
+    );
+  const hasViExplanation =
+    /(?:giai\s*thich|explanation).{0,24}(?:tieng\s*viet|vietnamese)|(?:tieng\s*viet|vietnamese).{0,24}(?:giai\s*thich|explanation)/.test(
+      norm,
+    );
+  if (hasEnQuestions && hasViExplanation) {
+    return "en_q_vi_e";
+  }
+
+  if (/\b(?:song\s*ngu|bilingual)\b/.test(norm)) {
+    return "bilingual";
+  }
+
+  if (/\b(?:tieng\s*anh|english|anh\s*ngu)\b/.test(norm)) {
+    return "en";
+  }
+
+  if (
+    /(?:ngon\s*ngu\s*goc|ngon\s*ngu\s*(?:cua\s*)?(?:tai\s*lieu|slide|bai\s*giang|pdf)|giu\s*nguyen\s*ngon\s*ngu|original\s*language|source\s*language|same\s*language\s*as)/.test(
+      norm,
+    )
+  ) {
+    return "source";
+  }
+
+  if (/\b(?:tieng\s*viet|vietnamese)\b/.test(norm)) {
+    return "vi";
+  }
+
+  return undefined;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function containsKeyword(normalizedHaystack: string, keyword: string): boolean {
+  if (/^[a-z0-9]+$/i.test(keyword) && keyword.length <= 4) {
+    return new RegExp(`\\b${escapeRegExp(keyword)}\\b`, "i").test(normalizedHaystack);
+  }
+  return normalizedHaystack.includes(keyword);
+}
 
 export function stripAccents(input: string): string {
   return input
@@ -98,11 +182,21 @@ export function extractRequestedQuestionCount(prompt: string): number | undefine
 }
 
 export function extractRequestedDifficulty(prompt: string): QuizDifficulty | undefined {
+  const lower = prompt.toLowerCase();
   const norm = stripAccents(prompt).toLowerCase();
   if (/\b(?:hon hop|mix|mixed|da dang do kho)\b/.test(norm)) return "mixed";
-  if (/\b(?:kho|nang cao|van dung cao|thach thuc|hard)\b/.test(norm)) return "hard";
+  if (/(?:^|[^\p{L}])khó(?:$|[^\p{L}])/iu.test(lower) || /\b(?:do kho kho|muc kho|cau kho|nang cao|van dung cao|thach thuc|hard)\b/.test(norm)) {
+    return "hard";
+  }
   if (/\b(?:trung binh|vua phai|medium)\b/.test(norm)) return "medium";
-  if (/\b(?:de|co ban|nhap mon|easy)\b/.test(norm) && !/\bde\s+nham\b/.test(norm)) return "easy";
+  // Match accented "dễ" (not "để"/"đề") and exclude "dễ nhầm"
+  if (
+    (/(?:^|[^\p{L}])dễ(?:$|[^\p{L}])/iu.test(lower) ||
+      /\b(?:do kho de|muc de|cau de|co ban|nhap mon|easy)\b/.test(norm)) &&
+    !/\bde\s+nham\b/.test(norm)
+  ) {
+    return "easy";
+  }
   return undefined;
 }
 
@@ -243,6 +337,7 @@ export function analyzeCustomPrompt(params: {
 
   const effectiveQuestionCount = promptCount ?? params.requestedQuestionCount;
   const effectiveDifficulty = extractRequestedDifficulty(normalizedPrompt) ?? params.requestedDifficulty;
+  const outputLanguage = extractRequestedLanguage(normalizedPrompt);
 
   // 4. Validate requested page range against actual PDF pages & non-skipped chunks
   const pageRange = extractRequestedPageRange(normalizedPrompt);
@@ -298,7 +393,7 @@ export function analyzeCustomPrompt(params: {
   if (focusKeywords.length > 0) {
     const matchedChunks = candidateChunks.filter((chunk) => {
       const hay = stripAccents(chunk.content).toLowerCase();
-      return focusKeywords.some((kw) => hay.includes(kw));
+      return focusKeywords.some((kw) => containsKeyword(hay, kw));
     });
 
     if (matchedChunks.length === 0) {
@@ -337,6 +432,19 @@ export function analyzeCustomPrompt(params: {
         : `Trang ${pageRange.start}–${pageRange.end}`,
     );
   }
+  if (outputLanguage) {
+    const langLabel =
+      outputLanguage === "en"
+        ? "Tiếng Anh"
+        : outputLanguage === "source"
+          ? "Ngôn ngữ gốc tài liệu"
+          : outputLanguage === "en_q_vi_e"
+            ? "Câu hỏi Tiếng Anh · Giải thích Tiếng Việt"
+            : outputLanguage === "bilingual"
+              ? "Song ngữ Anh–Việt"
+              : "Tiếng Việt";
+    summaryParts.push(`Ngôn ngữ: ${langLabel}`);
+  }
   if (focusKeywords.length > 0) {
     summaryParts.push(`Chủ đề: ${focusKeywords.slice(0, 3).join(", ")}`);
   }
@@ -346,6 +454,7 @@ export function analyzeCustomPrompt(params: {
     normalizedPrompt,
     effectiveQuestionCount,
     effectiveDifficulty,
+    outputLanguage,
     pageRange,
     focusKeywords,
     assistantSummary: summaryParts.join(" · "),
