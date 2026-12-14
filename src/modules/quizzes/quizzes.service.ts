@@ -446,6 +446,7 @@ export async function getQuiz(userId: string, quizId: string) {
               pageNumber: true,
               chunk: {
                 select: {
+                  chunkIndex: true,
                   imageStorageKey: true,
                   elementType: true,
                   metadata: true,

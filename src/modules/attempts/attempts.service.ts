@@ -131,6 +131,7 @@ export async function createAttempt(
               pageNumber: true,
               chunk: {
                 select: {
+                  chunkIndex: true,
                   imageStorageKey: true,
                   elementType: true,
                   metadata: true,
@@ -353,7 +354,7 @@ export async function completeAttempt(userId: string, attemptId: string) {
       sources: {
         include: {
           document: { select: { originalFilename: true } },
-          chunk: { select: { imageStorageKey: true, elementType: true, metadata: true } },
+          chunk: { select: { chunkIndex: true, imageStorageKey: true, elementType: true, metadata: true } },
         },
         orderBy: { pageNumber: "asc" },
       },
@@ -432,7 +433,7 @@ export async function getAttempt(userId: string, attemptId: string) {
       sources: {
         include: {
           document: { select: { originalFilename: true } },
-          chunk: { select: { imageStorageKey: true, elementType: true, metadata: true } },
+          chunk: { select: { chunkIndex: true, imageStorageKey: true, elementType: true, metadata: true } },
         },
         orderBy: { pageNumber: "asc" },
       },
