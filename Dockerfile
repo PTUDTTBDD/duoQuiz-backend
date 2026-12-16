@@ -13,6 +13,7 @@ RUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; \
 
 COPY tsconfig.json ./
 COPY prisma ./prisma
+COPY assets ./assets
 COPY src ./src
 
 RUN npx prisma generate && pnpm build
@@ -30,6 +31,7 @@ COPY --from=builder /app/package.json ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/prisma ./prisma
+COPY --from=builder /app/assets ./assets
 
 USER appuser
 

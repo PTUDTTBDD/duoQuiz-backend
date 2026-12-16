@@ -212,7 +212,10 @@ export async function requestPasswordReset(email: string) {
   if (!otp) return;
 
   try {
-    await sendPasswordResetCode(email, code);
+    await sendPasswordResetCode(email, code, {
+      recipientName: user.fullName,
+      expiresInMinutes: Math.round(OTP_TTL_MS / 60_000),
+    });
   } catch {
     await prisma.otpCode.delete({ where: { id: otp.id } }).catch(() => undefined);
     throw new AppError(503, "EMAIL_DELIVERY_FAILED", "Không gửi được email. Vui lòng thử lại sau.");
