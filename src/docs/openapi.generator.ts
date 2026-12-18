@@ -366,12 +366,38 @@ export function buildOpenApiDocument() {
     attemptStats: quizAttemptStatsSchema.optional(),
     createdAt: z.string(),
   }).openapi("QuizSummary");
+  const questionVerificationStatusSchema = z
+    .enum(["NONE", "VERIFIED_REVISED", "VERIFIED_CONFIRMED"])
+    .openapi("QuestionVerificationStatus");
+  const questionVerificationDetailSchema = z.object({
+    status: questionVerificationStatusSchema,
+    verifiedAt: z.string().nullable(),
+    summary: z.string().nullable(),
+    pdfPages: z.array(z.object({
+      documentId: z.string().uuid(),
+      documentName: z.string(),
+      pageNumber: z.number().int().positive(),
+    })),
+    webSources: z.array(z.object({
+      title: z.string(),
+      url: z.string(),
+    })),
+    usedWebSearch: z.boolean(),
+  }).openapi("QuestionVerificationDetail");
+  const verificationBatchSummarySchema = z.object({
+    processedCount: z.number().int().nonnegative(),
+    revisedCount: z.number().int().nonnegative(),
+    confirmedCount: z.number().int().nonnegative(),
+    failedCount: z.number().int().nonnegative(),
+  }).openapi("VerificationBatchSummary");
   const quizQuestionPublicSchema = z.object({
     id: z.string().uuid(),
     questionText: z.string(),
     options: z.array(z.string()).length(4),
     difficulty: z.string(),
     status: z.string().optional(),
+    verificationStatus: questionVerificationStatusSchema.optional(),
+    verifiedAt: z.string().nullable().optional(),
     hasSource: z.boolean().optional(),
     mediaAssets: z.array(questionMediaAssetSchema).optional(),
   }).openapi("QuizQuestionPublic");
@@ -395,6 +421,7 @@ export function buildOpenApiDocument() {
     explanation: z.string(),
     sources: z.array(questionSourceSchema),
     sourceUnavailableReason: z.string().nullable(),
+    verification: questionVerificationDetailSchema.nullable().optional(),
     mediaAssets: z.array(questionMediaAssetSchema).optional(),
   }).openapi("AttemptReviewItem");
 
@@ -471,6 +498,7 @@ export function buildOpenApiDocument() {
       200: jsonResponse(
         z.object({
           quiz: quizSummarySchema.extend({
+            pendingFlagCount: z.number().int().nonnegative().optional(),
             skippedPagesSummary: z.array(quizSkippedDocSchema).optional(),
             error: z.object({ code: z.string(), message: z.string() }).nullable(),
           }),
@@ -486,16 +514,21 @@ export function buildOpenApiDocument() {
 
   registry.registerPath({
     method: "post", path: "/api/v1/quizzes/{quizId}/attempts", tags: ["Attempts"],
-    summary: "Start a quiz attempt in IMMEDIATE or REVIEW_AFTER_SUBMIT mode",
+    summary: "Start a quiz attempt (lazily verifies pending flagged questions with PDF + Web Search before starting)",
     security: [{ BearerAuth: [] }],
     request: { params: quizIdParamsSchema, body: requestBody(createAttemptSchema, { mode: "IMMEDIATE" }) },
     responses: {
       201: jsonResponse(
-        z.object({ attempt: attemptSummarySchema, questions: z.array(quizQuestionPublicSchema) }),
+        z.object({
+          attempt: attemptSummarySchema,
+          verificationSummary: verificationBatchSummarySchema.optional(),
+          questions: z.array(quizQuestionPublicSchema),
+        }),
         "Attempt created",
         {
           attempt: { id: exampleAttemptId, quizSetId: exampleQuiz.id, mode: "IMMEDIATE", totalQuestions: 10, score: null, startedAt: "2026-11-23T00:05:00.000Z", completedAt: null },
-          questions: [{ id: exampleQuestionId, questionText: exampleQuestionPublic.questionText, options: exampleQuestionPublic.options, difficulty: "medium" }],
+          verificationSummary: { processedCount: 0, revisedCount: 0, confirmedCount: 0, failedCount: 0 },
+          questions: [{ id: exampleQuestionId, questionText: exampleQuestionPublic.questionText, options: exampleQuestionPublic.options, difficulty: "medium", verificationStatus: "NONE", verifiedAt: null }],
         },
       ),
       400: errorResponse, 401: errorResponse, 404: errorResponse,
@@ -521,6 +554,7 @@ export function buildOpenApiDocument() {
             explanation: z.string().optional(),
             sources: z.array(questionSourceSchema).optional(),
             sourceUnavailableReason: z.string().nullable().optional(),
+            verification: questionVerificationDetailSchema.nullable().optional(),
           })),
           review: z.array(reviewItemSchema).nullable(),
         }),
@@ -549,6 +583,7 @@ export function buildOpenApiDocument() {
           explanation: z.string().optional(),
           sources: z.array(questionSourceSchema).optional(),
           sourceUnavailableReason: z.string().nullable().optional(),
+          verification: questionVerificationDetailSchema.nullable().optional(),
         }),
         "Answer recorded",
         {
@@ -604,19 +639,28 @@ export function buildOpenApiDocument() {
 
   registry.registerPath({
     method: "post", path: "/api/v1/questions/{questionId}/flags", tags: ["Flags"],
-    summary: "Flag a question as wrong/unclear (unique per user/question)",
+    summary: "Flag a question for AI cross-checking on next retake (up to 3 verifications per question)",
     security: [{ BearerAuth: [] }],
     request: { params: questionIdParamsSchema, body: requestBody(createFlagSchema, { reasonCode: "WRONG_SOURCE", note: "Trang nguồn không khớp với giải thích." }) },
     responses: {
       201: jsonResponse(
         z.object({
-          flag: z.object({ id: z.string().uuid(), questionId: z.string().uuid(), reasonCode: z.string(), note: z.string().nullable(), createdAt: z.string() }),
+          flag: z.object({
+            id: z.string().uuid(),
+            questionId: z.string().uuid(),
+            reasonCode: z.string(),
+            note: z.string().nullable(),
+            verificationStatus: z.enum(["PENDING", "VERIFYING", "ACCEPTED_FIXED", "REJECTED_VALID", "FAILED"]).optional(),
+            createdAt: z.string(),
+          }),
           questionStatus: z.enum(["ACTIVE", "UNDER_REVIEW", "HIDDEN"]),
+          remainingVerifications: z.number().int().nonnegative().optional(),
         }),
         "Flag created",
         {
-          flag: { id: "11111111-2222-4333-8444-555555555555", questionId: exampleQuestionId, reasonCode: "WRONG_SOURCE", note: "Trang nguồn không khớp với giải thích.", createdAt: "2026-11-23T00:15:00.000Z" },
+          flag: { id: "11111111-2222-4333-8444-555555555555", questionId: exampleQuestionId, reasonCode: "WRONG_SOURCE", note: "Trang nguồn không khớp với giải thích.", verificationStatus: "PENDING", createdAt: "2026-11-23T00:15:00.000Z" },
           questionStatus: "UNDER_REVIEW",
+          remainingVerifications: 3,
         },
       ),
       400: errorResponse, 401: errorResponse, 404: errorResponse, 409: errorResponse,
@@ -727,17 +771,21 @@ export function buildOpenApiDocument() {
 
   registry.registerPath({
     method: "get", path: "/api/v1/reviews/due", tags: ["Reviews"],
-    summary: "List due Leitner review cards (nextReviewAt <= now) and Box 1-4 summary",
-    description: "Chỉ trả thẻ của user đã đến hạn ôn (UTC), không lộ đáp án trước khi trả lời.",
+    summary: "List due or early-practice Leitner review cards and Box 1-4 summary",
+    description: "Mặc định trả thẻ đã đến hạn ôn (scope=due, nextReviewAt <= now). Hỗ trợ scope=early để ôn sớm thẻ chưa đến hạn mà không lộ đáp án trước khi trả lời.",
     security: [{ BearerAuth: [] }],
     request: { query: dueReviewsQuerySchema },
     responses: {
       200: jsonResponse(
         z.object({
+          scope: z.enum(["due", "early"]),
           summary: z.object({
             totalCards: z.number().int(),
             dueCount: z.number().int(),
+            dueSubjectCount: z.number().int(),
+            upcomingCount: z.number().int(),
             masteredCount: z.number().int(),
+            nextDueAt: z.string().nullable(),
             boxes: z.object({ box1: z.number().int(), box2: z.number().int(), box3: z.number().int(), box4: z.number().int() }),
           }),
           dueCards: z.array(z.object({
@@ -752,12 +800,29 @@ export function buildOpenApiDocument() {
             status: z.enum(["ACTIVE", "MASTERED"]),
             lastReviewedAt: z.string().nullable(),
             nextReviewAt: z.string(),
-            question: z.object({ id: z.string().uuid(), questionText: z.string(), options: z.array(z.string()).length(4), difficulty: z.string() }),
+            question: z.object({
+              id: z.string().uuid(),
+              questionText: z.string(),
+              options: z.array(z.string()).length(4),
+              difficulty: z.string(),
+              verificationStatus: questionVerificationStatusSchema.optional(),
+              verifiedAt: z.string().nullable().optional(),
+              mediaAssets: z.array(questionMediaAssetSchema),
+            }),
           })),
         }),
-        "Due review cards",
+        "Due or early-practice review cards",
         {
-          summary: { totalCards: 4, dueCount: 1, masteredCount: 1, boxes: { box1: 2, box2: 1, box3: 0, box4: 1 } },
+          scope: "due",
+          summary: {
+            totalCards: 4,
+            dueCount: 1,
+            dueSubjectCount: 1,
+            upcomingCount: 3,
+            masteredCount: 1,
+            nextDueAt: "2026-11-24T00:00:00.000Z",
+            boxes: { box1: 2, box2: 1, box3: 0, box4: 1 },
+          },
           dueCards: [{
             cardId: "33333333-4444-4555-8666-777777777777",
             questionId: exampleQuestionId,
@@ -770,7 +835,13 @@ export function buildOpenApiDocument() {
             status: "ACTIVE",
             lastReviewedAt: null,
             nextReviewAt: "2026-11-23T00:00:00.000Z",
-            question: { id: exampleQuestionId, questionText: exampleQuestionPublic.questionText, options: exampleQuestionPublic.options, difficulty: "medium" },
+            question: {
+              id: exampleQuestionId,
+              questionText: exampleQuestionPublic.questionText,
+              options: exampleQuestionPublic.options,
+              difficulty: "medium",
+              mediaAssets: [],
+            },
           }],
         },
       ),
@@ -780,10 +851,10 @@ export function buildOpenApiDocument() {
 
   registry.registerPath({
     method: "post", path: "/api/v1/reviews/{questionId}/answer", tags: ["Reviews"],
-    summary: "Submit an answer for a due Leitner review card (Box 1-4: 1/3/7/14 days)",
-    description: "Server tự chấm điểm. Đúng tăng hộp tối đa 4 (MASTERED), sai về Box 1. Gọi lặp khi thẻ chưa đến hạn trả alreadyReviewed=true và không thăng hộp hai lần.",
+    summary: "Submit an answer for a Leitner review card (Box 1-4: 1/3/7/14 days, or early practice)",
+    description: "Server tự chấm điểm. Khi thẻ đến hạn: đúng tăng hộp tối đa 4 (MASTERED), sai về Box 1. Khi practiceEarly=true trên thẻ chưa đến hạn: chấm đúng/sai và trả giải thích/nguồn nhưng giữ nguyên hộp & lịch đến hạn.",
     security: [{ BearerAuth: [] }],
-    request: { params: reviewQuestionParamsSchema, body: requestBody(answerReviewSchema, { selectedIndex: 0 }) },
+    request: { params: reviewQuestionParamsSchema, body: requestBody(answerReviewSchema, { selectedIndex: 0, practiceEarly: false }) },
     responses: {
       200: jsonResponse(
         z.object({
@@ -791,11 +862,13 @@ export function buildOpenApiDocument() {
           questionId: z.string().uuid(),
           selectedIndex: z.number().int(),
           alreadyReviewed: z.boolean(),
+          isEarlyPractice: z.boolean(),
           isCorrect: z.boolean(),
           correctIndex: z.number().int(),
           explanation: z.string(),
           sources: z.array(questionSourceSchema),
           sourceUnavailableReason: z.string().nullable(),
+          verification: questionVerificationDetailSchema.nullable().optional(),
           previousBox: z.number().int(),
           newBox: z.number().int(),
           intervalDays: z.number().int(),
@@ -810,6 +883,7 @@ export function buildOpenApiDocument() {
           questionId: exampleQuestionId,
           selectedIndex: 0,
           alreadyReviewed: false,
+          isEarlyPractice: false,
           isCorrect: true,
           correctIndex: 0,
           explanation: "Khóa chính xác định duy nhất mỗi bản ghi và không được phép NULL.",

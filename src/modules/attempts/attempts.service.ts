@@ -2,6 +2,10 @@ import { Prisma } from "@prisma/client";
 import type { z } from "zod";
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../utils/errors.js";
+import {
+  formatQuestionVerificationDetail,
+  verifyPendingFlagsForQuiz,
+} from "../flags/flag-verification.service.js";
 import { recordWrongAnswerToLeitner } from "../reviews/review-cards.service.js";
 import { resolveQuestionMediaAssetsMap } from "../quizzes/question-media.js";
 import type { createAttemptSchema, submitAnswerSchema } from "./attempts.schemas.js";
@@ -114,6 +118,20 @@ export async function createAttempt(
   quizId: string,
   input: z.infer<typeof createAttemptSchema>,
 ) {
+  const existingQuiz = await prisma.quizSet.findFirst({
+    where: { id: quizId, userId },
+    select: { id: true, status: true },
+  });
+  if (!existingQuiz) {
+    throw new AppError(404, "QUIZ_NOT_FOUND", "Không tìm thấy bộ câu hỏi.");
+  }
+  if (existingQuiz.status !== "READY") {
+    throw new AppError(400, "QUIZ_NOT_READY", "Bộ câu hỏi chưa sẵn sàng để làm bài.");
+  }
+
+  // Lazy on Retake: only verify pending flagged questions when the user actually starts a retake
+  const verificationSummary = await verifyPendingFlagsForQuiz(userId, quizId);
+
   const quiz = await prisma.quizSet.findFirst({
     where: { id: quizId, userId },
     include: {
@@ -125,6 +143,8 @@ export async function createAttempt(
           questionText: true,
           options: true,
           difficulty: true,
+          verificationStatus: true,
+          verifiedAt: true,
           sources: {
             select: {
               documentId: true,
@@ -146,9 +166,6 @@ export async function createAttempt(
 
   if (!quiz) {
     throw new AppError(404, "QUIZ_NOT_FOUND", "Không tìm thấy bộ câu hỏi.");
-  }
-  if (quiz.status !== "READY") {
-    throw new AppError(400, "QUIZ_NOT_READY", "Bộ câu hỏi chưa sẵn sàng để làm bài.");
   }
   if (quiz.questions.length === 0) {
     throw new AppError(400, "QUIZ_HAS_NO_ACTIVE_QUESTIONS", "Bộ câu hỏi không còn câu hỏi hợp lệ.");
@@ -185,6 +202,7 @@ export async function createAttempt(
       startedAt: attempt.startedAt,
       completedAt: attempt.completedAt,
     },
+    verificationSummary,
     questions: questionOrder.map((id) => {
       const q = questionById.get(id)!;
       return {
@@ -192,6 +210,8 @@ export async function createAttempt(
         questionText: q.questionText,
         options: q.options as string[],
         difficulty: q.difficulty,
+        verificationStatus: q.verificationStatus,
+        verifiedAt: q.verifiedAt ? q.verifiedAt.toISOString() : null,
         mediaAssets: mediaMap.get(q.id) ?? [],
       };
     }),
@@ -307,6 +327,7 @@ export async function submitAnswer(
     explanation: result.question.explanation,
     sources,
     sourceUnavailableReason: sources.length === 0 ? "NO_GROUNDED_SOURCE" : null,
+    verification: formatQuestionVerificationDetail(result.question),
   };
 }
 
@@ -389,6 +410,7 @@ export async function completeAttempt(userId: string, attemptId: string) {
         explanation: q.explanation,
         sources,
         sourceUnavailableReason: sources.length === 0 ? "NO_GROUNDED_SOURCE" : null,
+        verification: formatQuestionVerificationDetail(q),
         mediaAssets: mediaMap.get(q.id) ?? [],
       };
     })
@@ -479,6 +501,7 @@ export async function getAttempt(userId: string, attemptId: string) {
           explanation: q.explanation,
           sources,
           sourceUnavailableReason: sources.length === 0 ? "NO_GROUNDED_SOURCE" : null,
+          verification: formatQuestionVerificationDetail(q),
           mediaAssets: mediaMap.get(q.id) ?? [],
         };
       })
@@ -511,6 +534,8 @@ export async function getAttempt(userId: string, attemptId: string) {
         questionText: q.questionText,
         options: q.options as string[],
         difficulty: q.difficulty,
+        verificationStatus: q.verificationStatus,
+        verifiedAt: q.verifiedAt ? q.verifiedAt.toISOString() : null,
         mediaAssets: mediaMap.get(q.id) ?? [],
       };
     })
@@ -528,6 +553,7 @@ export async function getAttempt(userId: string, attemptId: string) {
         explanation: q.explanation,
         sources,
         sourceUnavailableReason: sources.length === 0 ? "NO_GROUNDED_SOURCE" : null,
+        verification: formatQuestionVerificationDetail(q),
       };
     }
     return {
