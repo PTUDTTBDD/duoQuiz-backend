@@ -5,6 +5,7 @@ import { prisma } from "../../config/prisma.js";
 import { quizQueue } from "../../queues/queues.js";
 import { AppError } from "../../utils/errors.js";
 import { DELETING_MARKER, notDeletingFilter } from "../documents/documents.service.js";
+import { MAX_FLAG_VERIFICATIONS_PER_QUESTION } from "../flags/flag-verification.service.js";
 import { computeQuizCacheKey } from "./cache-key.js";
 import { analyzeCustomPrompt } from "./prompt-analyzer.js";
 import { resolveQuestionMediaAssetsMap } from "./question-media.js";
@@ -440,6 +441,8 @@ export async function getQuiz(userId: string, quizId: string) {
           options: true,
           difficulty: true,
           status: true,
+          verificationStatus: true,
+          verifiedAt: true,
           sources: {
             select: {
               documentId: true,
@@ -494,10 +497,27 @@ export async function getQuiz(userId: string, quizId: string) {
           options: q.options as string[],
           difficulty: q.difficulty,
           status: q.status,
+          verificationStatus: q.verificationStatus,
+          verifiedAt: q.verifiedAt ? q.verifiedAt.toISOString() : null,
           hasSource: q.sources.length > 0,
           mediaAssets: mediaMap.get(q.id) ?? [],
         }))
       : [];
+
+  const pendingFlagCount =
+    quiz.status === "READY"
+      ? await prisma.questionFlag.count({
+          where: {
+            userId,
+            verificationStatus: { in: ["PENDING", "FAILED"] },
+            question: {
+              quizSetId: quiz.id,
+              status: { not: "HIDDEN" },
+              verificationCount: { lt: MAX_FLAG_VERIFICATIONS_PER_QUESTION },
+            },
+          },
+        })
+      : 0;
 
   const skippedPagesSummary = quiz.documents
     .map((d) => ({
@@ -513,6 +533,7 @@ export async function getQuiz(userId: string, quizId: string) {
   return {
     quiz: {
       ...formatQuizSummary(quiz),
+      pendingFlagCount,
       skippedPagesSummary,
       error:
         quiz.status === "FAILED_LLM"

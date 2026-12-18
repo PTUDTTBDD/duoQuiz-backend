@@ -10,7 +10,7 @@ describe("auth password reset email template", () => {
     const rendered = buildPasswordResetEmailTemplate({
       email: "student@hcmut.edu.vn",
       code: "711092",
-      recipientName: "Nguyễn Chí Công",
+      recipientName: "Hồ Chí Công",
       expiresInMinutes: 10,
       hasInlineLogo: true,
     });

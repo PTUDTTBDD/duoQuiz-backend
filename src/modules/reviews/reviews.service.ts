@@ -2,8 +2,13 @@ import type { Prisma } from "@prisma/client";
 import type { z } from "zod";
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../utils/errors.js";
+import { formatQuestionVerificationDetail } from "../flags/flag-verification.service.js";
+import { resolveQuestionMediaAssetsMap } from "../quizzes/question-media.js";
 import { computeLeitnerUpdate } from "./leitner.js";
-import type { answerReviewSchema, dueReviewsQuerySchema } from "./reviews.schemas.js";
+import type {
+  answerReviewSchema,
+  dueReviewsQuerySchema,
+} from "./reviews.schemas.js";
 
 interface FormattedSource {
   documentId: string;
@@ -51,17 +56,32 @@ export async function getDueReviews(
     },
   };
 
-  const [allCards, dueCards] = await Promise.all([
+  const isEarlyScope = query.scope === "early";
+
+  const [allCards, selectedCards] = await Promise.all([
     prisma.reviewCard.findMany({
       where: baseWhere,
-      select: { box: true, status: true, nextReviewAt: true },
+      select: {
+        box: true,
+        status: true,
+        nextReviewAt: true,
+        question: {
+          select: {
+            quizSet: {
+              select: { subjectId: true },
+            },
+          },
+        },
+      },
     }),
     prisma.reviewCard.findMany({
       where: {
         ...baseWhere,
-        nextReviewAt: { lte: now },
+        nextReviewAt: isEarlyScope ? { gt: now } : { lte: now },
       },
-      orderBy: [{ nextReviewAt: "asc" }, { box: "asc" }],
+      orderBy: isEarlyScope
+        ? [{ box: "asc" }, { nextReviewAt: "asc" }]
+        : [{ nextReviewAt: "asc" }, { box: "asc" }],
       take: query.limit,
       include: {
         question: {
@@ -70,11 +90,28 @@ export async function getDueReviews(
             questionText: true,
             options: true,
             difficulty: true,
+            verificationStatus: true,
+            verifiedAt: true,
             quizSet: {
               select: {
                 subjectId: true,
                 subject: { select: { name: true } },
               },
+            },
+            sources: {
+              select: {
+                documentId: true,
+                pageNumber: true,
+                chunk: {
+                  select: {
+                    chunkIndex: true,
+                    imageStorageKey: true,
+                    elementType: true,
+                    metadata: true,
+                  },
+                },
+              },
+              orderBy: { pageNumber: "asc" },
             },
           },
         },
@@ -83,8 +120,11 @@ export async function getDueReviews(
   ]);
 
   const boxes = { box1: 0, box2: 0, box3: 0, box4: 0 };
+  const dueSubjectIds = new Set<string>();
   let dueCount = 0;
+  let upcomingCount = 0;
   let masteredCount = 0;
+  let earliestUpcoming: Date | null = null;
 
   for (const card of allCards) {
     if (card.box === 1) boxes.box1 += 1;
@@ -93,17 +133,37 @@ export async function getDueReviews(
     else if (card.box >= 4) boxes.box4 += 1;
 
     if (card.status === "MASTERED") masteredCount += 1;
-    if (card.nextReviewAt <= now) dueCount += 1;
+    if (card.nextReviewAt <= now) {
+      dueCount += 1;
+      dueSubjectIds.add(card.question.quizSet.subjectId);
+    } else {
+      upcomingCount += 1;
+      if (!earliestUpcoming || card.nextReviewAt < earliestUpcoming) {
+        earliestUpcoming = card.nextReviewAt;
+      }
+    }
   }
 
+  const mediaMap = await resolveQuestionMediaAssetsMap(
+    selectedCards.map((c) => ({
+      id: c.question.id,
+      questionText: c.question.questionText,
+      sources: c.question.sources,
+    })),
+  );
+
   return {
+    scope: query.scope,
     summary: {
       totalCards: allCards.length,
       dueCount,
+      dueSubjectCount: dueSubjectIds.size,
+      upcomingCount,
       masteredCount,
+      nextDueAt: earliestUpcoming ? earliestUpcoming.toISOString() : null,
       boxes,
     },
-    dueCards: dueCards.map((c) => ({
+    dueCards: selectedCards.map((c) => ({
       cardId: c.id,
       questionId: c.questionId,
       subjectId: c.question.quizSet.subjectId,
@@ -120,6 +180,9 @@ export async function getDueReviews(
         questionText: c.question.questionText,
         options: c.question.options as string[],
         difficulty: c.question.difficulty,
+        verificationStatus: c.question.verificationStatus,
+        verifiedAt: c.question.verifiedAt ? c.question.verifiedAt.toISOString() : null,
+        mediaAssets: mediaMap.get(c.question.id) ?? [],
       },
     })),
   };
@@ -150,11 +213,42 @@ export async function answerReview(
   });
 
   if (!card) {
-    throw new AppError(404, "REVIEW_CARD_NOT_FOUND", "Không tìm thấy thẻ ôn tập cho câu hỏi này.");
+    throw new AppError(
+      404,
+      "REVIEW_CARD_NOT_FOUND",
+      "Không tìm thấy thẻ ôn tập cho câu hỏi này.",
+    );
   }
 
   const sources = formatSources(card.question.sources);
-  const sourceUnavailableReason = sources.length === 0 ? "NO_GROUNDED_SOURCE" : null;
+  const sourceUnavailableReason =
+    sources.length === 0 ? "NO_GROUNDED_SOURCE" : null;
+  const verification = formatQuestionVerificationDetail(card.question);
+  const isCorrect = input.selectedIndex === card.question.correctIndex;
+
+  // Early practice mode: grade answer & return explanation/sources without mutating Leitner box/schedule
+  if (card.nextReviewAt > now && input.practiceEarly) {
+    return {
+      reviewEventId: null,
+      questionId,
+      selectedIndex: input.selectedIndex,
+      alreadyReviewed: false,
+      isEarlyPractice: true,
+      isCorrect,
+      correctIndex: card.question.correctIndex,
+      explanation: card.question.explanation,
+      sources,
+      sourceUnavailableReason,
+      verification,
+      previousBox: card.box,
+      newBox: card.box,
+      intervalDays: card.intervalDays,
+      status: card.status,
+      correctStreak: card.correctStreak,
+      wrongCount: card.wrongCount,
+      nextReviewAt: card.nextReviewAt,
+    };
+  }
 
   // Idempotency guard: if card is not yet due (e.g. duplicate submit), do not promote twice
   if (card.nextReviewAt > now) {
@@ -164,11 +258,13 @@ export async function answerReview(
       questionId,
       selectedIndex: lastEvent?.selectedIndex ?? input.selectedIndex,
       alreadyReviewed: true,
-      isCorrect: lastEvent ? lastEvent.wasCorrect : input.selectedIndex === card.question.correctIndex,
+      isEarlyPractice: false,
+      isCorrect: lastEvent ? lastEvent.wasCorrect : isCorrect,
       correctIndex: card.question.correctIndex,
       explanation: card.question.explanation,
       sources,
       sourceUnavailableReason,
+      verification,
       previousBox: lastEvent?.previousBox ?? card.box,
       newBox: card.box,
       intervalDays: card.intervalDays,
@@ -179,7 +275,6 @@ export async function answerReview(
     };
   }
 
-  const isCorrect = input.selectedIndex === card.question.correctIndex;
   const update = computeLeitnerUpdate(card.box, isCorrect, now);
 
   const applied = await prisma.$transaction(async (tx) => {
@@ -211,7 +306,9 @@ export async function answerReview(
       },
     });
 
-    const updatedCard = await tx.reviewCard.findUniqueOrThrow({ where: { id: card.id } });
+    const updatedCard = await tx.reviewCard.findUniqueOrThrow({
+      where: { id: card.id },
+    });
     return { card: updatedCard, eventId: createdEvent.id };
   });
 
@@ -227,11 +324,13 @@ export async function answerReview(
       questionId,
       selectedIndex: lastEvent?.selectedIndex ?? input.selectedIndex,
       alreadyReviewed: true,
+      isEarlyPractice: false,
       isCorrect: lastEvent ? lastEvent.wasCorrect : isCorrect,
       correctIndex: card.question.correctIndex,
       explanation: card.question.explanation,
       sources,
       sourceUnavailableReason,
+      verification,
       previousBox: lastEvent?.previousBox ?? latest.box,
       newBox: latest.box,
       intervalDays: latest.intervalDays,
@@ -247,11 +346,13 @@ export async function answerReview(
     questionId,
     selectedIndex: input.selectedIndex,
     alreadyReviewed: false,
+    isEarlyPractice: false,
     isCorrect,
     correctIndex: card.question.correctIndex,
     explanation: card.question.explanation,
     sources,
     sourceUnavailableReason,
+    verification,
     previousBox: update.previousBox,
     newBox: applied.card.box,
     intervalDays: applied.card.intervalDays,

@@ -49,6 +49,20 @@ enum FlagReasonCode {
   OTHER
 }
 
+enum FlagVerificationStatus {
+  PENDING
+  VERIFYING
+  ACCEPTED_FIXED
+  REJECTED_VALID
+  FAILED
+}
+
+enum QuestionVerificationStatus {
+  NONE
+  VERIFIED_REVISED
+  VERIFIED_CONFIRMED
+}
+
 enum ProcessingJobStatus {
   QUEUED
   RUNNING
@@ -238,15 +252,20 @@ model QuizSetDocument {
 }
 
 model QuizQuestion {
-  id           String             @id @default(uuid()) @db.Uuid
-  quizSetId    String             @map("quiz_set_id") @db.Uuid
-  questionText String             @map("question_text")
-  options      Json
-  correctIndex Int                @map("correct_index")
-  explanation  String
-  difficulty   String             @default("medium")
-  status       QuizQuestionStatus @default(ACTIVE)
-  createdAt    DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  id                  String                     @id @default(uuid()) @db.Uuid
+  quizSetId           String                     @map("quiz_set_id") @db.Uuid
+  questionText        String                     @map("question_text")
+  options             Json
+  correctIndex        Int                        @map("correct_index")
+  explanation         String
+  difficulty          String                     @default("medium")
+  status              QuizQuestionStatus         @default(ACTIVE)
+  verificationStatus  QuestionVerificationStatus @default(NONE) @map("verification_status")
+  verifiedAt          DateTime?                  @map("verified_at") @db.Timestamptz(6)
+  verificationSummary String?                    @map("verification_summary")
+  verificationSources Json?                      @map("verification_sources")
+  verificationCount   Int                        @default(0) @map("verification_count")
+  createdAt           DateTime                   @default(now()) @map("created_at") @db.Timestamptz(6)
 
   quizSet          QuizSet           @relation(fields: [quizSetId], references: [id], onDelete: Cascade)
   sources          QuestionSource[]
@@ -349,17 +368,26 @@ model ReviewEvent {
 }
 
 model QuestionFlag {
-  id         String         @id @default(uuid()) @db.Uuid
-  questionId String         @map("question_id") @db.Uuid
-  userId     String         @map("user_id") @db.Uuid
-  reasonCode FlagReasonCode @map("reason_code")
-  note       String?
-  createdAt  DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  id                  String                 @id @default(uuid()) @db.Uuid
+  questionId          String                 @map("question_id") @db.Uuid
+  userId              String                 @map("user_id") @db.Uuid
+  reasonCode          FlagReasonCode         @map("reason_code")
+  note                String?
+  verificationStatus  FlagVerificationStatus @default(PENDING) @map("verification_status")
+  verdictSummary      String?                @map("verdict_summary")
+  verificationSources Json?                  @map("verification_sources")
+  previousSnapshot    Json?                  @map("previous_snapshot")
+  revisedSnapshot     Json?                  @map("revised_snapshot")
+  attemptCount        Int                    @default(0) @map("attempt_count")
+  verifiedAt          DateTime?              @map("verified_at") @db.Timestamptz(6)
+  createdAt           DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime               @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   question QuizQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
   user     User         @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, questionId])
+  @@index([verificationStatus])
   @@map("question_flags")
 }
 
